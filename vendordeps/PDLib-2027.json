@@ -1,0 +1,55 @@
+{
+  "cppDependencies": [
+    {
+      "artifactId": "pdlib-cpp",
+      "binaryPlatforms": [
+        "linuxarm64",
+        "linuxx86-64",
+        "osxuniversal",
+        "windowsx86-64"
+      ],
+      "groupId": "ca.pd.lib",
+      "headerClassifier": "headers",
+      "libName": "pdlib",
+      "sharedLibrary": true,
+      "skipInvalidPlatforms": true,
+      "version": "2027.0.1.0"
+    }
+  ],
+  "fileName": "PDLib-2027.json",
+  "frcYear": "2027",
+  "javaDependencies": [
+    {
+      "artifactId": "pdlib-core-java",
+      "groupId": "ca.pd.lib",
+      "version": "2027.0.1.0"
+    },
+    {
+      "artifactId": "pdlib-wpilib-java",
+      "groupId": "ca.pd.lib",
+      "version": "2027.0.1.0"
+    }
+  ],
+  "jniDependencies": [
+    {
+      "artifactId": "pdlib-native",
+      "groupId": "ca.pd.lib",
+      "isJar": false,
+      "skipInvalidPlatforms": true,
+      "validPlatforms": [
+        "linuxarm64",
+        "linuxx86-64",
+        "osxuniversal",
+        "windowsx86-64"
+      ],
+      "version": "2027.0.1.0"
+    }
+  ],
+  "jsonUrl": "https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/next/vendordeps/PDLib-2027.json",
+  "mavenUrls": [
+    "https://maven.prometheusdynamics.ca/releases"
+  ],
+  "name": "PDLib",
+  "uuid": "8b7e4c10-2d4f-4a8e-9b1c-70d11b002027",
+  "version": "2027.0.1.0"
+}

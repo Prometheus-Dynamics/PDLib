@@ -1,0 +1,17 @@
+/target
+**/*.rs.bk
+*.so
+*.so.*
+*.dylib
+*.dll
+*.a
+*.o
+*.class
+*.jar
+__pycache__/
+*.pyc
+.pytest_cache/
+build/
+.gradle/
+.DS_Store
+.env

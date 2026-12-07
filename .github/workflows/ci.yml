@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - next
+  pull_request:
+    branches:
+      - next
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Build, Bindings, Smoke Tests & ARM64 Cross-Compile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install Rust toolchain from rust-toolchain.toml + aarch64 target
+        shell: bash
+        run: |
+          pin=$(sed -n 's/^channel = "\(.*\)"\r*$/\1/p' rust-toolchain.toml)
+          rustup set profile minimal
+          rustup toolchain install "$pin" --component rustfmt --component clippy --target aarch64-unknown-linux-gnu
+          rustup default "$pin"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install aarch64 cross-compiler and JDK
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu openjdk-21-jdk-headless
+
+      - name: Run full check suite
+        run: ./scripts/check.sh

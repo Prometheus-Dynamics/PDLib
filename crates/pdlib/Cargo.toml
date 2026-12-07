@@ -1,0 +1,28 @@
+[package]
+name = "pdlib"
+description = "Pure Rust client library for Prometheus Dynamics hardware over Orion."
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+orion.workspace = true
+orion-msg-topics.workspace = true
+orion-wire.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[[example]]
+name = "quickstart"
+path = "../../examples/rust/quickstart.rs"
+
+[[example]]
+name = "live_smoke"
+path = "../../examples/rust/live_smoke.rs"
+
+[lints]
+workspace = true

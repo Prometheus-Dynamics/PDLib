@@ -1,0 +1,1056 @@
+//! Emits standalone typed Python bindings (`bindings/python/pdlib`) over `libpdlib` via `ctypes`
+//! with chainable per-signal `.refresh()`, `age_seconds()` / `has_updated()` / `sequence()` /
+//! `require()` / `as_float(strict=True)` fail-loud reads, plus tiny pure value-type RobotPy
+//! geometry conversions (`bindings/python/pdlib_wpilib`).
+
+use crate::spec::{ABI_MAJOR, GENERATED_BANNER, GeneratedFile, PACKAGE_VERSION};
+
+pub fn generate() -> Vec<GeneratedFile> {
+    vec![
+        GeneratedFile {
+            rel_path: "bindings/python/pyproject.toml".to_owned(),
+            content: emit_pyproject(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/python/pdlib/_native.py".to_owned(),
+            content: emit_native_py(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/python/pdlib/__init__.py".to_owned(),
+            content: emit_init_py(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/python/pdlib_wpilib/__init__.py".to_owned(),
+            content: emit_wpilib_py(),
+        },
+    ]
+}
+
+fn emit_pyproject() -> String {
+    format!(
+        r#"# {GENERATED_BANNER}
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pdlib"
+version = "{PACKAGE_VERSION}"
+description = "Prometheus Dynamics hardware client library over Orion"
+requires-python = ">=3.10"
+license = {{ text = "GPL-2.0-or-later" }}
+
+[tool.setuptools.packages.find]
+include = ["pdlib*", "pdlib_wpilib*"]
+"#
+    )
+}
+
+fn emit_native_py() -> String {
+    format!(
+        r#"# {GENERATED_BANNER}
+"""Low-level ctypes bridge to libpdlib."""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import sys
+from pathlib import Path
+
+
+class PdVec3(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double), ("z", ctypes.c_double)]
+
+
+class PdQuaternion(ctypes.Structure):
+    _fields_ = [
+        ("w", ctypes.c_double),
+        ("x", ctypes.c_double),
+        ("y", ctypes.c_double),
+        ("z", ctypes.c_double),
+    ]
+
+
+class PdPose3d(ctypes.Structure):
+    _fields_ = [("translation", PdVec3), ("rotation", PdQuaternion)]
+
+
+class PdTransform3d(ctypes.Structure):
+    _fields_ = [("translation", PdVec3), ("rotation", PdQuaternion)]
+
+
+class PdPoint2d(ctypes.Structure):
+    _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
+
+
+class PdPoseEstimate(ctypes.Structure):
+    _fields_ = [
+        ("pose", PdPose3d),
+        ("timestamp_ns", ctypes.c_uint64),
+        ("age_s", ctypes.c_double),
+        ("sequence", ctypes.c_uint64),
+        ("latency_s", ctypes.c_double),
+        ("avg_tag_dist_m", ctypes.c_double),
+        ("avg_tag_area", ctypes.c_double),
+        ("ambiguity", ctypes.c_double),
+        ("std_devs", ctypes.c_double * 6),
+        ("tag_count", ctypes.c_uint32),
+        ("status", ctypes.c_int32),
+    ]
+
+
+class PdTagDetection(ctypes.Structure):
+    _fields_ = [
+        ("camera_to_tag", PdPose3d),
+        ("robot_to_tag", PdPose3d),
+        ("center", PdPoint2d),
+        ("corners", PdPoint2d * 4),
+        ("decision_margin", ctypes.c_double),
+        ("ambiguity", ctypes.c_double),
+        ("id", ctypes.c_int32),
+        ("hamming", ctypes.c_uint8),
+        ("has_pose", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 2),
+    ]
+
+
+class PdImuSample(ctypes.Structure):
+    _fields_ = [
+        ("orientation", PdQuaternion),
+        ("accel", PdVec3),
+        ("gyro", PdVec3),
+        ("mag", PdVec3),
+        ("roll_rad", ctypes.c_double),
+        ("pitch_rad", ctypes.c_double),
+        ("yaw_rad", ctypes.c_double),
+        ("temperature_c", ctypes.c_double),
+        ("rate_hz", ctypes.c_double),
+        ("timestamp_ns", ctypes.c_uint64),
+        ("age_s", ctypes.c_double),
+        ("sequence", ctypes.c_uint64),
+        ("status", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+class PdLedPattern(ctypes.Structure):
+    _fields_ = [
+        ("mode", ctypes.c_uint32),
+        ("r", ctypes.c_uint8),
+        ("g", ctypes.c_uint8),
+        ("b", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8),
+        ("param", ctypes.c_double),
+    ]
+
+
+class PdScalarSample(ctypes.Structure):
+    _fields_ = [
+        ("value", ctypes.c_double),
+        ("timestamp_ns", ctypes.c_uint64),
+        ("age_s", ctypes.c_double),
+        ("sequence", ctypes.c_uint64),
+        ("status", ctypes.c_int32),
+        ("reserved", ctypes.c_int32),
+    ]
+
+
+class PdPortMeta(ctypes.Structure):
+    _fields_ = [
+        ("value_type", ctypes.c_int32),
+        ("status", ctypes.c_int32),
+        ("timestamp_ns", ctypes.c_uint64),
+        ("age_s", ctypes.c_double),
+        ("sequence", ctypes.c_uint64),
+        ("int_val", ctypes.c_int64),
+        ("float_val", ctypes.c_double),
+        ("bool_val", ctypes.c_uint8),
+        ("reserved", ctypes.c_uint8 * 7),
+    ]
+
+
+assert ctypes.sizeof(PdPoseEstimate) == 168
+assert ctypes.sizeof(PdTagDetection) == 216
+assert ctypes.sizeof(PdImuSample) == 176
+assert ctypes.sizeof(PdScalarSample) == 40
+assert ctypes.sizeof(PdPortMeta) == 56
+
+
+def _library_filename() -> str:
+    if sys.platform == "darwin":
+        return "libpdlib.dylib"
+    if sys.platform == "win32":
+        return "pdlib.dll"
+    return "libpdlib.so"
+
+
+def _load_library() -> ctypes.CDLL:
+    explicit = os.environ.get("PDLIB_LIB_PATH")
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    here = Path(__file__).resolve().parent
+    fname = _library_filename()
+    candidates.append(str(here / fname))
+    candidates.append(fname)
+
+    last_err: Exception | None = None
+    for path in candidates:
+        try:
+            lib = ctypes.CDLL(path)
+            _bind(lib)
+            major = ctypes.c_uint32()
+            minor = ctypes.c_uint32()
+            lib.pdlib_abi_version(ctypes.byref(major), ctypes.byref(minor))
+            if major.value != {ABI_MAJOR}:
+                raise RuntimeError(f"PDLib ABI mismatch: expected {ABI_MAJOR}.x, got {{major.value}}.{{minor.value}}")
+            return lib
+        except OSError as exc:
+            last_err = exc
+    raise OSError(f"Could not load {{fname}} (set PDLIB_LIB_PATH): {{last_err}}")
+
+
+def _bind(lib: ctypes.CDLL) -> None:
+    c_vp = ctypes.c_void_p
+    c_cp = ctypes.c_char_p
+    c_i32 = ctypes.c_int32
+    c_u32 = ctypes.c_uint32
+    c_u64 = ctypes.c_uint64
+    c_sz = ctypes.c_size_t
+    c_f64 = ctypes.c_double
+
+    lib.pdlib_abi_version.argtypes = [ctypes.POINTER(c_u32), ctypes.POINTER(c_u32)]
+    lib.pdlib_abi_version.restype = None
+    lib.pdlib_last_error.argtypes = []
+    lib.pdlib_last_error.restype = c_cp
+
+    lib.pdlib_configure.argtypes = [c_cp, c_cp, c_u32]
+    lib.pdlib_configure.restype = c_i32
+    lib.pdlib_use_simulated.argtypes = []
+    lib.pdlib_use_simulated.restype = c_i32
+    lib.pdlib_use_live.argtypes = []
+    lib.pdlib_use_live.restype = c_i32
+
+    lib.pdlib_raze_new.argtypes = [c_cp]
+    lib.pdlib_raze_new.restype = c_vp
+    lib.pdlib_raze_free.argtypes = [c_vp]
+    lib.pdlib_raze_free.restype = None
+    lib.pdlib_raze_pipeline.argtypes = [c_vp, c_cp]
+    lib.pdlib_raze_pipeline.restype = c_vp
+    lib.pdlib_raze_pose.argtypes = [c_vp, ctypes.POINTER(PdPoseEstimate)]
+    lib.pdlib_raze_pose.restype = c_i32
+    lib.pdlib_raze_tags.argtypes = [
+        c_vp, ctypes.POINTER(PdTagDetection), c_sz, ctypes.POINTER(c_sz), ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+    ]
+    lib.pdlib_raze_tags.restype = c_i32
+    lib.pdlib_raze_has_tag.argtypes = [c_vp, c_i32]
+    lib.pdlib_raze_has_tag.restype = c_i32
+    lib.pdlib_raze_switch_pipeline.argtypes = [c_vp, c_cp]
+    lib.pdlib_raze_switch_pipeline.restype = c_i32
+    lib.pdlib_raze_set_mount.argtypes = [c_vp, ctypes.POINTER(PdTransform3d)]
+    lib.pdlib_raze_set_mount.restype = c_i32
+    lib.pdlib_raze_is_connected.argtypes = [c_vp]
+    lib.pdlib_raze_is_connected.restype = c_i32
+    lib.pdlib_raze_wait_connected.argtypes = [c_vp, c_u32]
+    lib.pdlib_raze_wait_connected.restype = c_i32
+
+    lib.pdlib_pipeline_new.argtypes = [c_cp, c_cp]
+    lib.pdlib_pipeline_new.restype = c_vp
+    lib.pdlib_pipeline_free.argtypes = [c_vp]
+    lib.pdlib_pipeline_free.restype = None
+    lib.pdlib_pipeline_pose.argtypes = [c_vp, ctypes.POINTER(PdPoseEstimate)]
+    lib.pdlib_pipeline_pose.restype = c_i32
+    lib.pdlib_pipeline_pose_on.argtypes = [c_vp, c_cp, ctypes.POINTER(PdPoseEstimate)]
+    lib.pdlib_pipeline_pose_on.restype = c_i32
+    lib.pdlib_pipeline_output.argtypes = [
+        c_vp, c_cp, ctypes.POINTER(PdPortMeta), ctypes.c_char_p, c_sz, ctypes.POINTER(c_sz)
+    ]
+    lib.pdlib_pipeline_output.restype = c_i32
+    lib.pdlib_pipeline_ports_json.argtypes = [c_vp, ctypes.c_char_p, c_sz, ctypes.POINTER(c_sz)]
+    lib.pdlib_pipeline_ports_json.restype = c_i32
+    lib.pdlib_pipeline_set_param_json.argtypes = [c_vp, c_cp, c_cp]
+    lib.pdlib_pipeline_set_param_json.restype = c_i32
+    lib.pdlib_pipeline_activate.argtypes = [c_vp]
+    lib.pdlib_pipeline_activate.restype = c_i32
+
+    lib.pdlib_imu_new.argtypes = [c_cp]
+    lib.pdlib_imu_new.restype = c_vp
+    lib.pdlib_imu_free.argtypes = [c_vp]
+    lib.pdlib_imu_free.restype = None
+    lib.pdlib_imu_sample.argtypes = [c_vp, ctypes.POINTER(PdImuSample)]
+    lib.pdlib_imu_sample.restype = c_i32
+    lib.pdlib_imu_zero_yaw.argtypes = [c_vp]
+    lib.pdlib_imu_zero_yaw.restype = c_i32
+
+    lib.pdlib_led_new.argtypes = [c_cp]
+    lib.pdlib_led_new.restype = c_vp
+    lib.pdlib_led_free.argtypes = [c_vp]
+    lib.pdlib_led_free.restype = None
+    lib.pdlib_led_set.argtypes = [c_vp, ctypes.POINTER(PdLedPattern)]
+    lib.pdlib_led_set.restype = c_i32
+    lib.pdlib_led_off.argtypes = [c_vp]
+    lib.pdlib_led_off.restype = c_i32
+
+    lib.pdlib_sensor_new.argtypes = [c_cp]
+    lib.pdlib_sensor_new.restype = c_vp
+    lib.pdlib_sensor_free.argtypes = [c_vp]
+    lib.pdlib_sensor_free.restype = None
+    lib.pdlib_sensor_scalar.argtypes = [c_vp, c_cp, ctypes.POINTER(PdScalarSample)]
+    lib.pdlib_sensor_scalar.restype = c_i32
+
+    lib.pdlib_sim_inject_pose.argtypes = [c_cp, c_cp, ctypes.POINTER(PdPoseEstimate)]
+    lib.pdlib_sim_inject_pose.restype = c_i32
+    lib.pdlib_sim_inject_port_json.argtypes = [c_cp, c_cp, c_cp, c_cp, c_u64]
+    lib.pdlib_sim_inject_port_json.restype = c_i32
+    lib.pdlib_sim_inject_imu.argtypes = [c_cp, ctypes.POINTER(PdImuSample)]
+    lib.pdlib_sim_inject_imu.restype = c_i32
+    lib.pdlib_sim_inject_scalar.argtypes = [c_cp, c_cp, c_f64, c_u64]
+    lib.pdlib_sim_inject_scalar.restype = c_i32
+
+
+_LIB: ctypes.CDLL | None = None
+
+
+def lib() -> ctypes.CDLL:
+    global _LIB
+    if _LIB is None:
+        _LIB = _load_library()
+    return _LIB
+"#
+    )
+}
+
+fn emit_init_py() -> String {
+    format!(
+        r#"# {GENERATED_BANNER}
+"""PDLib Python client — pure SI + FLU hardware access over Orion with zero connect() ceremony,
+chainable per-signal `.refresh()`, and fail-loud checked reads."""
+
+from __future__ import annotations
+
+import ctypes
+import enum
+import json
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from ._native import (
+    PdImuSample,
+    PdLedPattern,
+    PdPortMeta,
+    PdPose3d,
+    PdPoseEstimate,
+    PdQuaternion,
+    PdScalarSample,
+    PdVec3,
+    lib,
+)
+
+
+class SignalStatus(enum.IntEnum):
+    OK = 0
+    STALE = 1
+    DISCONNECTED = 2
+    NOT_AVAILABLE = 3
+
+
+class ValueType(enum.IntEnum):
+    NULL = 0
+    BOOL = 1
+    INT = 2
+    FLOAT = 3
+    STRING = 4
+    FLOAT_ARRAY = 5
+    BYTES = 6
+    JSON = 7
+
+
+class SignalError(RuntimeError):
+    """Fail-loud error raised when a signal is missing, stale, disconnected, or mismatched."""
+
+    def __init__(self, kind: str, message: str) -> None:
+        super().__init__(message)
+        self.kind = kind
+
+
+@dataclass(frozen=True)
+class Vec3:
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+
+
+@dataclass(frozen=True)
+class Quaternion:
+    w: float = 1.0
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+
+    @property
+    def yaw_rad(self) -> float:
+        return math.atan2(
+            2.0 * (self.w * self.z + self.x * self.y),
+            1.0 - 2.0 * (self.y * self.y + self.z * self.z),
+        )
+
+
+@dataclass(frozen=True)
+class Pose3d:
+    x: float = 0.0
+    y: float = 0.0
+    z: float = 0.0
+    qw: float = 1.0
+    qx: float = 0.0
+    qy: float = 0.0
+    qz: float = 0.0
+
+    @property
+    def yaw_rad(self) -> float:
+        return Quaternion(self.qw, self.qx, self.qy, self.qz).yaw_rad
+
+
+@dataclass(frozen=True)
+class PoseEstimate:
+    pose: Pose3d
+    timestamp_ns: int
+    age_seconds: float
+    sequence: int
+    latency_s: float
+    tag_count: int
+    avg_tag_dist_m: float
+    avg_tag_area: float
+    ambiguity: float
+    status: SignalStatus
+
+    @property
+    def timestamp_s(self) -> float:
+        return self.timestamp_ns * 1e-9
+
+    @property
+    def is_fresh(self) -> bool:
+        return self.status == SignalStatus.OK
+
+
+@dataclass(frozen=True)
+class ImuSample:
+    orientation: Quaternion
+    accel: Vec3
+    gyro: Vec3
+    mag: Vec3
+    roll_rad: float
+    pitch_rad: float
+    yaw_rad: float
+    temperature_c: float
+    rate_hz: float
+    timestamp_ns: int
+    age_seconds: float
+    sequence: int
+    status: SignalStatus
+
+    @property
+    def is_fresh(self) -> bool:
+        return self.status == SignalStatus.OK
+
+
+def _check(rc: int) -> None:
+    if rc < 0:
+        msg = lib().pdlib_last_error()
+        raise RuntimeError(msg.decode("utf-8", errors="replace") if msg else f"pdlib error {{rc}}")
+
+
+def _require_fresh(status: SignalStatus, age_s: float, seq: int, max_age_s: float | None, name: str) -> None:
+    if status == SignalStatus.DISCONNECTED:
+        raise SignalError("disconnected", f"{{name}} is disconnected")
+    if status == SignalStatus.NOT_AVAILABLE or seq == 0:
+        raise SignalError("missing", f"{{name}} has no sample yet")
+    if status == SignalStatus.STALE or (max_age_s is not None and age_s > max_age_s):
+        raise SignalError("stale", f"{{name}} is stale (age={{age_s:.3f}}s)")
+
+
+def _pose_from_c(c: PdPoseEstimate) -> PoseEstimate:
+    return PoseEstimate(
+        pose=Pose3d(
+            x=c.pose.translation.x,
+            y=c.pose.translation.y,
+            z=c.pose.translation.z,
+            qw=c.pose.rotation.w,
+            qx=c.pose.rotation.x,
+            qy=c.pose.rotation.y,
+            qz=c.pose.rotation.z,
+        ),
+        timestamp_ns=c.timestamp_ns,
+        age_seconds=c.age_s,
+        sequence=c.sequence,
+        latency_s=c.latency_s,
+        tag_count=c.tag_count,
+        avg_tag_dist_m=c.avg_tag_dist_m,
+        avg_tag_area=c.avg_tag_area,
+        ambiguity=c.ambiguity,
+        status=SignalStatus(c.status),
+    )
+
+
+def configure(
+    default_address: str | None = None,
+    key_path: str | None = None,
+    stale_timeout_ms: int = 0,
+) -> None:
+    _check(
+        lib().pdlib_configure(
+            default_address.encode() if default_address else None,
+            key_path.encode() if key_path else None,
+            stale_timeout_ms,
+        )
+    )
+
+
+def use_simulated() -> None:
+    _check(lib().pdlib_use_simulated())
+
+
+def use_live() -> None:
+    _check(lib().pdlib_use_live())
+
+
+class PoseSignal:
+    """Chainable per-signal handle for a pipeline or Raze pose estimate."""
+
+    def __init__(self, owner: Any, handle: int, port: str | None = None, is_raze: bool = False) -> None:
+        self._owner = owner
+        self._handle = handle
+        self._port = port
+        self._is_raze = is_raze
+        self._cached: PoseEstimate | None = None
+        self._last_seq = 0
+        self._updated = False
+
+    def _read(self) -> PoseEstimate:
+        c = PdPoseEstimate()
+        if self._is_raze:
+            _check(lib().pdlib_raze_pose(self._handle, ctypes.byref(c)))
+        elif not self._port:
+            _check(lib().pdlib_pipeline_pose(self._handle, ctypes.byref(c)))
+        else:
+            _check(lib().pdlib_pipeline_pose_on(self._handle, self._port.encode(), ctypes.byref(c)))
+        return _pose_from_c(c)
+
+    def refresh(self) -> PoseSignal:
+        cur = self._read()
+        self._updated = cur.sequence > self._last_seq
+        self._last_seq = cur.sequence
+        self._cached = cur
+        return self
+
+    def _active(self) -> PoseEstimate:
+        return self._cached if self._cached is not None else self._read()
+
+    def get(self) -> PoseEstimate:
+        return self._active()
+
+    def require(self, max_age_s: float | None = None) -> PoseEstimate:
+        cur = self._active()
+        _require_fresh(cur.status, cur.age_seconds, cur.sequence, max_age_s, "pose")
+        return cur
+
+    def age_seconds(self) -> float:
+        return self._active().age_seconds
+
+    def age_ms(self) -> float:
+        s = self.age_seconds()
+        return s * 1e3 if math.isfinite(s) else s
+
+    def is_present(self) -> bool:
+        return self._active().sequence > 0
+
+    def is_fresh(self, max_age_s: float = 0.25) -> bool:
+        cur = self._active()
+        return cur.status == SignalStatus.OK and cur.age_seconds <= max_age_s
+
+    def is_stale(self, max_age_s: float = 0.25) -> bool:
+        return not self.is_fresh(max_age_s)
+
+    def has_updated(self) -> bool:
+        return self._updated if self._cached is not None else (self._read().sequence > self._last_seq)
+
+    def sequence(self) -> int:
+        return self._active().sequence
+
+    def timestamp_ns(self) -> int:
+        return self._active().timestamp_ns
+
+    def timestamp_seconds(self) -> float:
+        return self._active().timestamp_s
+
+    def status(self) -> SignalStatus:
+        return self._active().status
+
+
+class PortSignal:
+    """Chainable per-signal handle for any custom Daedalus output port."""
+
+    def __init__(self, owner: Any, handle: int, port: str) -> None:
+        self._owner = owner
+        self._handle = handle
+        self._port = port
+        self._cached: tuple[ValueType, SignalStatus, int, float, int, Any] | None = None
+        self._last_seq = 0
+        self._updated = False
+
+    def _read(self) -> tuple[ValueType, SignalStatus, int, float, int, Any]:
+        meta = PdPortMeta()
+        n = ctypes.c_size_t(0)
+        p = self._port.encode()
+        _check(lib().pdlib_pipeline_output(self._handle, p, ctypes.byref(meta), None, 0, ctypes.byref(n)))
+        buf = ctypes.create_string_buffer(n.value + 1)
+        _check(lib().pdlib_pipeline_output(self._handle, p, ctypes.byref(meta), buf, len(buf), ctypes.byref(n)))
+        parsed = json.loads(buf.value.decode("utf-8")) if n.value > 0 else None
+        return (
+            ValueType(meta.value_type),
+            SignalStatus(meta.status),
+            meta.timestamp_ns,
+            meta.age_s,
+            meta.sequence,
+            parsed,
+        )
+
+    def refresh(self) -> PortSignal:
+        cur = self._read()
+        self._updated = cur[4] > self._last_seq
+        self._last_seq = cur[4]
+        self._cached = cur
+        return self
+
+    def _active(self) -> tuple[ValueType, SignalStatus, int, float, int, Any]:
+        return self._cached if self._cached is not None else self._read()
+
+    def require(self, max_age_s: float | None = None) -> Any:
+        _, status, _, age_s, seq, val = self._active()
+        _require_fresh(status, age_s, seq, max_age_s, self._port)
+        return val
+
+    def as_float(self, *, strict: bool = False, default: float | None = None, max_age_s: float | None = None) -> float | None:
+        if strict:
+            val = self.require(max_age_s=max_age_s)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise SignalError("type_mismatch", f"{{self._port}}: expected float, got {{type(val).__name__}}")
+            return float(val)
+        _, _, _, _, seq, val = self._active()
+        if seq > 0 and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return float(val)
+        return default
+
+    def as_int(self, *, strict: bool = False, default: int | None = None, max_age_s: float | None = None) -> int | None:
+        if strict:
+            val = self.require(max_age_s=max_age_s)
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise SignalError("type_mismatch", f"{{self._port}}: expected int, got {{type(val).__name__}}")
+            return int(val)
+        _, _, _, _, seq, val = self._active()
+        if seq > 0 and isinstance(val, (int, float)) and not isinstance(val, bool):
+            return int(val)
+        return default
+
+    def as_bool(self, *, strict: bool = False, default: bool | None = None, max_age_s: float | None = None) -> bool | None:
+        if strict:
+            val = self.require(max_age_s=max_age_s)
+            if not isinstance(val, bool):
+                raise SignalError("type_mismatch", f"{{self._port}}: expected bool, got {{type(val).__name__}}")
+            return val
+        _, _, _, _, seq, val = self._active()
+        return bool(val) if seq > 0 and isinstance(val, (bool, int)) else default
+
+    def age_seconds(self) -> float:
+        return self._active()[3]
+
+    def age_ms(self) -> float:
+        s = self.age_seconds()
+        return s * 1e3 if math.isfinite(s) else s
+
+    def is_present(self) -> bool:
+        return self._active()[4] > 0
+
+    def is_fresh(self, max_age_s: float = 0.25) -> bool:
+        _, status, _, age_s, _, _ = self._active()
+        return status == SignalStatus.OK and age_s <= max_age_s
+
+    def is_stale(self, max_age_s: float = 0.25) -> bool:
+        return not self.is_fresh(max_age_s)
+
+    def has_updated(self) -> bool:
+        return self._updated if self._cached is not None else (self._read()[4] > self._last_seq)
+
+    def sequence(self) -> int:
+        return self._active()[4]
+
+    def timestamp_ns(self) -> int:
+        return self._active()[2]
+
+    def timestamp_seconds(self) -> float:
+        return self.timestamp_ns() * 1e-9
+
+    def status(self) -> SignalStatus:
+        return self._active()[1]
+
+
+class Pipeline:
+    """First-class handle to a named Daedalus pipeline on any target board."""
+
+    def __init__(self, target: str, name: str, _raw_handle: int | None = None) -> None:
+        self._handle = (
+            _raw_handle
+            if _raw_handle is not None
+            else lib().pdlib_pipeline_new(target.encode(), name.encode())
+        )
+        if not self._handle:
+            _check(-1)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            lib().pdlib_pipeline_free(h)
+            self._handle = None
+
+    def pose(self) -> PoseSignal:
+        return PoseSignal(self, self._handle)
+
+    def pose_on(self, port: str) -> PoseSignal:
+        return PoseSignal(self, self._handle, port=port)
+
+    def output(self, port: str) -> PortSignal:
+        return PortSignal(self, self._handle, port)
+
+    def ports(self) -> list[dict[str, str]]:
+        n = ctypes.c_size_t(0)
+        _check(lib().pdlib_pipeline_ports_json(self._handle, None, 0, ctypes.byref(n)))
+        buf = ctypes.create_string_buffer(n.value + 1)
+        _check(lib().pdlib_pipeline_ports_json(self._handle, buf, len(buf), ctypes.byref(n)))
+        return json.loads(buf.value.decode("utf-8")) if n.value > 0 else []
+
+    def set_param(self, key: str, value: Any) -> None:
+        _check(lib().pdlib_pipeline_set_param_json(self._handle, key.encode(), json.dumps(value).encode()))
+
+    def activate(self) -> None:
+        _check(lib().pdlib_pipeline_activate(self._handle))
+
+
+class Raze:
+    """HeliOS Raze / ESP32 vision board handle (zero connect() ceremony)."""
+
+    def __init__(self, target: str) -> None:
+        self._target = target
+        self._handle = lib().pdlib_raze_new(target.encode())
+        if not self._handle:
+            _check(-1)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            lib().pdlib_raze_free(h)
+            self._handle = None
+
+    def pipeline(self, name: str) -> Pipeline:
+        raw = lib().pdlib_raze_pipeline(self._handle, name.encode())
+        return Pipeline(self._target, name, _raw_handle=raw)
+
+    def robot_pose(self) -> PoseSignal:
+        return PoseSignal(self, self._handle, is_raze=True)
+
+    def has_tag(self, tag_id: int) -> bool:
+        return lib().pdlib_raze_has_tag(self._handle, tag_id) == 1
+
+    def switch_pipeline(self, name: str) -> None:
+        _check(lib().pdlib_raze_switch_pipeline(self._handle, name.encode()))
+
+    def is_connected(self) -> bool:
+        return lib().pdlib_raze_is_connected(self._handle) == 1
+
+    def wait_connected(self, timeout_ms: int = 3000) -> bool:
+        return lib().pdlib_raze_wait_connected(self._handle, timeout_ms) == 1
+
+
+VisionCamera = Raze
+
+
+class ImuSignal:
+    """Chainable per-signal handle for IMU samples."""
+
+    def __init__(self, owner: Any, handle: int) -> None:
+        self._owner = owner
+        self._handle = handle
+        self._cached: ImuSample | None = None
+        self._last_seq = 0
+        self._updated = False
+
+    def _read(self) -> ImuSample:
+        c = PdImuSample()
+        _check(lib().pdlib_imu_sample(self._handle, ctypes.byref(c)))
+        return ImuSample(
+            orientation=Quaternion(c.orientation.w, c.orientation.x, c.orientation.y, c.orientation.z),
+            accel=Vec3(c.accel.x, c.accel.y, c.accel.z),
+            gyro=Vec3(c.gyro.x, c.gyro.y, c.gyro.z),
+            mag=Vec3(c.mag.x, c.mag.y, c.mag.z),
+            roll_rad=c.roll_rad,
+            pitch_rad=c.pitch_rad,
+            yaw_rad=c.yaw_rad,
+            temperature_c=c.temperature_c,
+            rate_hz=c.rate_hz,
+            timestamp_ns=c.timestamp_ns,
+            age_seconds=c.age_s,
+            sequence=c.sequence,
+            status=SignalStatus(c.status),
+        )
+
+    def refresh(self) -> ImuSignal:
+        cur = self._read()
+        self._updated = cur.sequence > self._last_seq
+        self._last_seq = cur.sequence
+        self._cached = cur
+        return self
+
+    def get(self) -> ImuSample:
+        return self._cached if self._cached is not None else self._read()
+
+    def require(self, max_age_s: float | None = None) -> ImuSample:
+        cur = self.get()
+        _require_fresh(cur.status, cur.age_seconds, cur.sequence, max_age_s, "imu")
+        return cur
+
+    def has_updated(self) -> bool:
+        return self._updated if self._cached is not None else (self._read().sequence > self._last_seq)
+
+    def sequence(self) -> int:
+        return self.get().sequence
+
+    def age_seconds(self) -> float:
+        return self.get().age_seconds
+
+
+class Imu:
+    def __init__(self, target: str) -> None:
+        self._handle = lib().pdlib_imu_new(target.encode())
+        if not self._handle:
+            _check(-1)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            lib().pdlib_imu_free(h)
+            self._handle = None
+
+    def sample(self) -> ImuSignal:
+        return ImuSignal(self, self._handle)
+
+    def zero_yaw(self) -> None:
+        _check(lib().pdlib_imu_zero_yaw(self._handle))
+
+
+class LedRing:
+    def __init__(self, target: str) -> None:
+        self._handle = lib().pdlib_led_new(target.encode())
+        if not self._handle:
+            _check(-1)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            lib().pdlib_led_free(h)
+            self._handle = None
+
+    def set_solid(self, r: int, g: int, b: int) -> None:
+        pat = PdLedPattern(mode=1, r=r, g=g, b=b, reserved=0, param=0.0)
+        _check(lib().pdlib_led_set(self._handle, ctypes.byref(pat)))
+
+    def off(self) -> None:
+        _check(lib().pdlib_led_off(self._handle))
+
+
+class ScalarSignal:
+    """Chainable per-signal handle for a dynamic Lemnos sensor scalar field."""
+
+    def __init__(self, owner: Any, handle: int, field: str) -> None:
+        self._owner = owner
+        self._handle = handle
+        self._field = field
+        self._cached: PdScalarSample | None = None
+        self._last_seq = 0
+        self._updated = False
+
+    def _read(self) -> PdScalarSample:
+        out = PdScalarSample()
+        _check(lib().pdlib_sensor_scalar(self._handle, self._field.encode(), ctypes.byref(out)))
+        return out
+
+    def refresh(self) -> ScalarSignal:
+        cur = self._read()
+        self._updated = cur.sequence > self._last_seq
+        self._last_seq = cur.sequence
+        self._cached = cur
+        return self
+
+    def _active(self) -> PdScalarSample:
+        return self._cached if self._cached is not None else self._read()
+
+    def get(self) -> float:
+        return self._active().value
+
+    def require(self, max_age_s: float | None = None) -> float:
+        cur = self._active()
+        _require_fresh(SignalStatus(cur.status), cur.age_s, cur.sequence, max_age_s, self._field)
+        return cur.value
+
+    def age_seconds(self) -> float:
+        return self._active().age_s
+
+    def is_present(self) -> bool:
+        return self._active().sequence > 0
+
+    def has_updated(self) -> bool:
+        return self._updated if self._cached is not None else (self._read().sequence > self._last_seq)
+
+    def sequence(self) -> int:
+        return self._active().sequence
+
+
+class Sensor:
+    def __init__(self, target: str) -> None:
+        self._handle = lib().pdlib_sensor_new(target.encode())
+        if not self._handle:
+            _check(-1)
+
+    def __del__(self) -> None:
+        h = getattr(self, "_handle", None)
+        if h:
+            lib().pdlib_sensor_free(h)
+            self._handle = None
+
+    def scalar(self, field: str) -> ScalarSignal:
+        return ScalarSignal(self, self._handle, field)
+
+
+def sim_inject_pose(
+    target: str,
+    pipeline: str,
+    pose: Pose3d,
+    timestamp_ns: int = 0,
+    tag_count: int = 1,
+    avg_dist_m: float = 1.0,
+    ambiguity: float = 0.0,
+) -> None:
+    est = PdPoseEstimate(
+        pose=PdPose3d(
+            translation=PdVec3(pose.x, pose.y, pose.z),
+            rotation=PdQuaternion(pose.qw, pose.qx, pose.qy, pose.qz),
+        ),
+        timestamp_ns=timestamp_ns,
+        tag_count=tag_count,
+        avg_tag_dist_m=avg_dist_m,
+        ambiguity=ambiguity,
+    )
+    _check(lib().pdlib_sim_inject_pose(target.encode(), pipeline.encode(), ctypes.byref(est)))
+
+
+def sim_inject_port(target: str, pipeline: str, port: str, value: Any, timestamp_ns: int = 0) -> None:
+    _check(
+        lib().pdlib_sim_inject_port_json(
+            target.encode(), pipeline.encode(), port.encode(), json.dumps(value).encode(), timestamp_ns
+        )
+    )
+
+
+def sim_inject_imu(
+    target: str,
+    yaw_rad: float = 0.0,
+    roll_rad: float = 0.0,
+    pitch_rad: float = 0.0,
+    rate_hz: float = 100.0,
+    timestamp_ns: int = 0,
+) -> None:
+    cr, sr = math.cos(roll_rad * 0.5), math.sin(roll_rad * 0.5)
+    cp, sp = math.cos(pitch_rad * 0.5), math.sin(pitch_rad * 0.5)
+    cy, sy = math.cos(yaw_rad * 0.5), math.sin(yaw_rad * 0.5)
+    s = PdImuSample(
+        orientation=PdQuaternion(
+            w=cr * cp * cy + sr * sp * sy,
+            x=sr * cp * cy - cr * sp * sy,
+            y=cr * sp * cy + sr * cp * sy,
+            z=cr * cp * sy - sr * sp * cy,
+        ),
+        roll_rad=roll_rad,
+        pitch_rad=pitch_rad,
+        yaw_rad=yaw_rad,
+        rate_hz=rate_hz,
+        timestamp_ns=timestamp_ns,
+    )
+    _check(lib().pdlib_sim_inject_imu(target.encode(), ctypes.byref(s)))
+
+
+def sim_inject_scalar(target: str, field: str, value: float, timestamp_ns: int = 0) -> None:
+    _check(lib().pdlib_sim_inject_scalar(target.encode(), field.encode(), value, timestamp_ns))
+
+
+__all__ = [
+    "Imu",
+    "ImuSample",
+    "ImuSignal",
+    "LedRing",
+    "Pipeline",
+    "PortSignal",
+    "Pose3d",
+    "PoseEstimate",
+    "PoseSignal",
+    "Quaternion",
+    "Raze",
+    "ScalarSignal",
+    "Sensor",
+    "SignalError",
+    "SignalStatus",
+    "ValueType",
+    "Vec3",
+    "VisionCamera",
+    "configure",
+    "sim_inject_imu",
+    "sim_inject_port",
+    "sim_inject_pose",
+    "sim_inject_scalar",
+    "use_live",
+    "use_simulated",
+]
+"#
+    )
+}
+
+fn emit_wpilib_py() -> String {
+    format!(
+        r#"# {GENERATED_BANNER}
+"""Pure value-type conversions between PDLib SI+FLU geometry and RobotPy wpimath.geometry.
+
+Contains ZERO WPILib wrapper or proxy classes: pass converted poses directly to
+your own SwerveDrive4PoseEstimator.addVisionMeasurement(...).
+"""
+
+from __future__ import annotations
+
+from wpimath.geometry import Pose2d, Pose3d, Quaternion, Rotation2d, Rotation3d
+
+from pdlib import Pose3d as PdPose3d
+
+
+def to_rotation3d(p: PdPose3d) -> Rotation3d:
+    return Rotation3d(Quaternion(p.qw, p.qx, p.qy, p.qz))
+
+
+def to_pose3d(p: PdPose3d) -> Pose3d:
+    return Pose3d(p.x, p.y, p.z, to_rotation3d(p))
+
+
+def to_pose2d(p: PdPose3d) -> Pose2d:
+    return Pose2d(p.x, p.y, Rotation2d(p.yaw_rad))
+
+
+__all__ = ["to_pose2d", "to_pose3d", "to_rotation3d"]
+"#
+    )
+}
