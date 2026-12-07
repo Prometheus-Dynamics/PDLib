@@ -82,6 +82,22 @@ pub fn generate() -> Vec<GeneratedFile> {
             content: emit_wpilib_geometry_java(),
         },
         GeneratedFile {
+            rel_path: "bindings/java/settings.gradle".to_owned(),
+            content: emit_settings_gradle(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/java/build.gradle".to_owned(),
+            content: emit_root_build_gradle(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/java/pdlib-core/build.gradle".to_owned(),
+            content: emit_core_build_gradle(),
+        },
+        GeneratedFile {
+            rel_path: "bindings/java/pdlib-wpilib/build.gradle".to_owned(),
+            content: emit_wpilib_build_gradle(),
+        },
+        GeneratedFile {
             rel_path: "vendordeps/PDLib-2027.json".to_owned(),
             content: emit_vendordep(
                 2027,
@@ -108,17 +124,18 @@ fn emit_native_java() -> String {
         r#"// {GENERATED_BANNER}
 package ca.pd.lib.internal;
 
+import java.io.IOException;
+import java.io.InputStream;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+
 public final class PdlibNative {{
     public static final int EXPECTED_ABI_MAJOR = {ABI_MAJOR};
     public static final int EXPECTED_ABI_MINOR = {ABI_MINOR};
 
     static {{
-        String explicit = System.getProperty("pdlib.library.path");
-        if (explicit != null && !explicit.isEmpty()) {{
-            System.load(explicit);
-        }} else {{
-            System.loadLibrary("pdlib");
-        }}
+        loadNativeLibrary();
         if (abiMajor() != EXPECTED_ABI_MAJOR) {{
             throw new UnsatisfiedLinkError(
                 "PDLib native ABI mismatch: expected " + EXPECTED_ABI_MAJOR + ".x, got "
@@ -128,6 +145,75 @@ public final class PdlibNative {{
     }}
 
     private PdlibNative() {{}}
+
+    /**
+     * Resolve and load {{@code libpdlib}} via:
+     * 1. Explicit {{@code -Dpdlib.library.path=/path/to/libpdlib.so}}
+     * 2. Standard {{@code System.loadLibrary("pdlib")}} (WPILib vendordep / SystemCore system path)
+     * 3. Bundled JAR resource {{@code /native/<platform>/<libname>}} ({{@code linuxarm64}}, {{@code linuxx86-64}}, etc.)
+     */
+    private static void loadNativeLibrary() {{
+        String explicit = System.getProperty("pdlib.library.path");
+        if (explicit != null && !explicit.isEmpty()) {{
+            System.load(explicit);
+            return;
+        }}
+        try {{
+            System.loadLibrary("pdlib");
+            return;
+        }} catch (UnsatisfiedLinkError ignored) {{
+            // Fall through to bundled classpath extraction.
+        }}
+        String platform = detectPlatform();
+        String libFile = mapLibraryFilename();
+        String resourcePath = "/native/" + platform + "/" + libFile;
+        try (InputStream in = PdlibNative.class.getResourceAsStream(resourcePath)) {{
+            if (in == null) {{
+                throw new UnsatisfiedLinkError(
+                    "Could not load 'pdlib' from java.library.path or bundled resource " + resourcePath
+                );
+            }}
+            Path tmp = Files.createTempFile("pdlib-", "-" + libFile);
+            tmp.toFile().deleteOnExit();
+            Files.copy(in, tmp, StandardCopyOption.REPLACE_EXISTING);
+            System.load(tmp.toAbsolutePath().toString());
+        }} catch (IOException e) {{
+            UnsatisfiedLinkError err = new UnsatisfiedLinkError(
+                "Failed extracting bundled PDLib native library " + resourcePath + ": " + e.getMessage()
+            );
+            err.initCause(e);
+            throw err;
+        }}
+    }}
+
+    public static String detectPlatform() {{
+        String os = System.getProperty("os.name", "").toLowerCase();
+        String arch = System.getProperty("os.arch", "").toLowerCase();
+        if (os.contains("win")) {{
+            return "windowsx86-64";
+        }}
+        if (os.contains("mac") || os.contains("darwin")) {{
+            return "osxuniversal";
+        }}
+        if (arch.contains("aarch64") || arch.contains("arm64")) {{
+            return "linuxarm64";
+        }}
+        if (arch.contains("arm")) {{
+            return "linuxathena";
+        }}
+        return "linuxx86-64";
+    }}
+
+    private static String mapLibraryFilename() {{
+        String os = System.getProperty("os.name", "").toLowerCase();
+        if (os.contains("win")) {{
+            return "pdlib.dll";
+        }}
+        if (os.contains("mac") || os.contains("darwin")) {{
+            return "libpdlib.dylib";
+        }}
+        return "libpdlib.so";
+    }}
 
     public static native int abiMajor();
     public static native int abiMinor();
@@ -1055,6 +1141,107 @@ public final class PDGeometry {{
         return new edu.wpi.first.math.geometry.Pose2d(
             p.x, p.y, new edu.wpi.first.math.geometry.Rotation2d(p.yawRad())
         );
+    }}
+}}
+"#
+    )
+}
+
+fn emit_settings_gradle() -> String {
+    format!(
+        r#"// {GENERATED_BANNER}
+rootProject.name = 'pdlib'
+include ':pdlib-core'
+include ':pdlib-wpilib'
+"#
+    )
+}
+
+fn emit_root_build_gradle() -> String {
+    format!(
+        r#"// {GENERATED_BANNER}
+allprojects {{
+    group = 'ca.pd.lib'
+    version = findProperty('pdlibVersion') ?: '{PACKAGE_VERSION}'
+
+    repositories {{
+        mavenCentral()
+        maven {{
+            name = 'WPILib'
+            url = uri('https://frcmaven.wpi.edu/artifactory/release/')
+        }}
+    }}
+}}
+
+subprojects {{
+    plugins.withId('java') {{
+        java {{
+            sourceCompatibility = JavaVersion.VERSION_17
+            targetCompatibility = JavaVersion.VERSION_17
+        }}
+        tasks.withType(JavaCompile).configureEach {{
+            options.encoding = 'UTF-8'
+            options.release = 17
+        }}
+    }}
+}}
+"#
+    )
+}
+
+fn emit_core_build_gradle() -> String {
+    format!(
+        r#"// {GENERATED_BANNER}
+// Pure Java PDLib core (ZERO WPILib dependencies).
+// Bundles native libraries placed under src/main/resources/native/<platform>/libpdlib.so.
+plugins {{
+    id 'java-library'
+}}
+
+base {{
+    archivesName = 'pdlib-core'
+}}
+
+jar {{
+    archiveFileName = 'pdlib-core.jar'
+    manifest {{
+        attributes(
+            'Implementation-Title': 'PDLib Core',
+            'Implementation-Version': project.version
+        )
+    }}
+}}
+"#
+    )
+}
+
+fn emit_wpilib_build_gradle() -> String {
+    format!(
+        r#"// {GENERATED_BANNER}
+// Thin optional WPILib geometry conversions ONLY (PDGeometry.java).
+// Zero WPILib proxy or subsystem wrappers.
+plugins {{
+    id 'java-library'
+}}
+
+def wpilibVersion = findProperty('wpilibVersion') ?: '2026.2.1'
+
+base {{
+    archivesName = 'pdlib-wpilib'
+}}
+
+dependencies {{
+    api project(':pdlib-core')
+    compileOnly "edu.wpi.first.wpimath:wpimath-java:${{wpilibVersion}}"
+}}
+
+jar {{
+    archiveFileName = 'pdlib-wpilib.jar'
+    manifest {{
+        attributes(
+            'Implementation-Title': 'PDLib WPILib Geometry Conversions',
+            'Implementation-Version': project.version
+        )
     }}
 }}
 "#

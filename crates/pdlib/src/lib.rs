@@ -350,4 +350,92 @@ mod tests {
             Err(SignalError::Disconnected { .. })
         ));
     }
+
+    #[test]
+    fn helios_outputs_topic_multi_port_per_port_independence_and_discovery() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _sim = use_simulated();
+
+        let ep = "orion+tcp://172.31.209.217:9200";
+        let res = "helios-raze-a317bcbee5226d57";
+
+        let algae = Pipeline::new(ep, "algae-tracker");
+        let other = Pipeline::new(ep, "reef-loc");
+        let algae_x = algae.output("algae_x");
+        let algae_seen = algae.output("algae_seen");
+        let other_x = other.output("algae_x");
+
+        // Event 1: `algae_x` triggers at ts=123, `ports` summary also carries `algae_seen` at ts=120.
+        let ev1 = serde_json::json!({
+            "graph": "algae-tracker",
+            "run_id": 7,
+            "port": "algae_x",
+            "type": "f64",
+            "value": 0.42,
+            "timestamp_ns": 123,
+            "at_ms": 1765080000000_u64,
+            "ports": {
+                "algae_x": { "type": "f64", "value": 0.42, "timestamp_ns": 123, "at_ms": 1765080000000_u64 },
+                "algae_seen": { "type": "bool", "value": true, "timestamp_ns": 120, "at_ms": 1765080000000_u64 }
+            }
+        });
+        let f1 = decode::decode_outputs_json(&ev1, 123, Transform3d::identity());
+        runtime::global().route_pipeline_frame(ep, res, &f1);
+
+        // Both ports are immediately discovered via `ports()` and populated.
+        let ports = algae.ports();
+        assert_eq!(ports.len(), 2);
+        assert!(
+            ports
+                .iter()
+                .any(|p| p.name == "algae_x" && p.value_type == ValueType::Float)
+        );
+        assert!(
+            ports
+                .iter()
+                .any(|p| p.name == "algae_seen" && p.value_type == ValueType::Bool)
+        );
+
+        assert_eq!(algae_x.refresh().require_f64().unwrap(), 0.42);
+        assert!(algae_x.has_updated());
+        assert_eq!(algae_x.sequence(), 1);
+        assert_eq!(algae_x.timestamp_ns(), 123);
+
+        assert!(algae_seen.refresh().require_bool().unwrap());
+        assert!(algae_seen.has_updated());
+        assert_eq!(algae_seen.sequence(), 1);
+        assert_eq!(algae_seen.timestamp_ns(), 120);
+
+        // Graph filtering: `reef-loc` MUST NOT receive `algae-tracker`'s ports.
+        assert!(!other_x.is_present());
+
+        // Event 2: ONLY `algae_x` updates at ts=150; `ports` still carries `algae_seen` at ts=120.
+        let ev2 = serde_json::json!({
+            "graph": "algae-tracker",
+            "run_id": 7,
+            "port": "algae_x",
+            "type": "f64",
+            "value": 0.68,
+            "timestamp_ns": 150,
+            "at_ms": 1765080000020_u64,
+            "ports": {
+                "algae_x": { "type": "f64", "value": 0.68, "timestamp_ns": 150, "at_ms": 1765080000020_u64 },
+                "algae_seen": { "type": "bool", "value": true, "timestamp_ns": 120, "at_ms": 1765080000000_u64 }
+            }
+        });
+        let f2 = decode::decode_outputs_json(&ev2, 150, Transform3d::identity());
+        runtime::global().route_pipeline_frame(ep, res, &f2);
+
+        // `algae_x` updated -> sequence 2, has_updated == true!
+        assert_eq!(algae_x.refresh().require_f64().unwrap(), 0.68);
+        assert!(algae_x.has_updated());
+        assert_eq!(algae_x.sequence(), 2);
+        assert_eq!(algae_x.timestamp_ns(), 150);
+
+        // `algae_seen` did NOT change -> sequence stays 1, has_updated == false!
+        assert!(algae_seen.refresh().require_bool().unwrap());
+        assert!(!algae_seen.has_updated());
+        assert_eq!(algae_seen.sequence(), 1);
+        assert_eq!(algae_seen.timestamp_ns(), 120);
+    }
 }

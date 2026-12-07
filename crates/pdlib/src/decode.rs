@@ -1,16 +1,33 @@
 //! Decoders for HeliOS Raze, HeliOS ESP32, Daedalus custom pipeline outputs, and Lemnos binary topics.
 
 use crate::types::{
-    ImuSample, Point2d, Pose3d, PoseEstimate, Quaternion, TagDetection, Transform3d, Vec3,
+    ImuSample, Point2d, Pose3d, PoseEstimate, Quaternion, TagDetection, Transform3d, ValueType,
+    Vec3,
 };
 use crate::value::Value;
 use orion::topics::FieldType;
 use std::collections::HashMap;
 
-/// Parsed contents of a `<resource>.detections` or generic pipeline output payload.
+/// One decoded output port update from `<resource>.outputs` or `<resource>.detections`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DecodedPortUpdate {
+    /// Port name (e.g. `"algae_x"`, `"centroid_x"`).
+    pub name: String,
+    /// Decoded value payload.
+    pub value: Value,
+    /// Optional explicit type hint from `"type"` (e.g. `"f64"`, `"bool"`, `"string"`).
+    pub type_hint: Option<ValueType>,
+    /// Per-port hardware timestamp in nanoseconds.
+    pub timestamp_ns: u64,
+    /// True when this port is the triggering event (`"port"`), false when it came from the
+    /// `"ports"` summary snapshot map (used to preserve per-port `has_updated()`/`sequence()`).
+    pub is_trigger: bool,
+}
+
+/// Parsed contents of a `<resource>.detections` or `<resource>.outputs` payload.
 #[derive(Clone, Debug, Default)]
 pub struct DecodedPipelineFrame {
-    /// Pipeline / Daedalus graph name (e.g. `"apriltag-live"`, `"reef-loc"`).
+    /// Pipeline / Daedalus graph name (e.g. `"apriltag-live"`, `"algae-tracker"`).
     pub graph: Option<String>,
     /// Capture timestamp in nanoseconds (board `CLOCK_MONOTONIC` or `SampleTime`).
     pub timestamp_ns: u64,
@@ -20,22 +37,71 @@ pub struct DecodedPipelineFrame {
     pub tags: Vec<TagDetection>,
     /// True if `detections` key was explicitly present (even if empty).
     pub has_detections: bool,
-    /// Named generic output port values discovered in this frame.
-    pub ports: Vec<(String, Value)>,
+    /// Named generic output port updates discovered in this frame.
+    pub ports: Vec<DecodedPortUpdate>,
 }
 
-/// Parsed contents of a `<resource>.board_fast` payload (Linux & ESP32).
-#[derive(Clone, Debug, Default)]
-pub struct DecodedBoardFast {
-    pub timestamp_ns: u64,
-    pub imu: Option<ImuSample>,
-    pub scalars: Vec<(String, f64)>,
-    pub pipeline: Option<DecodedPipelineFrame>,
-}
-
-/// Decode a HeliOS `<resource>.detections` or custom Daedalus port JSON payload.
+/// Parse a type name string from `helios-api`'s `<resource>.outputs` JSON into [`ValueType`].
 #[must_use]
-pub fn decode_detections_json(
+pub fn parse_value_type_hint(type_str: &str) -> Option<ValueType> {
+    match type_str.trim().to_ascii_lowercase().as_str() {
+        "null" | "none" | "unit" => Some(ValueType::Null),
+        "bool" | "boolean" => Some(ValueType::Bool),
+        "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" => {
+            Some(ValueType::Int)
+        }
+        "float" | "f32" | "f64" | "double" | "number" => Some(ValueType::Float),
+        "str" | "string" | "text" => Some(ValueType::String),
+        "f64[]" | "f32[]" | "float[]" | "float_array" | "vec<f64>" | "number[]" => {
+            Some(ValueType::FloatArray)
+        }
+        "bytes" | "u8[]" | "binary" => Some(ValueType::Bytes),
+        "json" | "object" | "array" | "struct" => Some(ValueType::Json),
+        _ => None,
+    }
+}
+
+fn coerce_with_hint(raw: &serde_json::Value, hint: Option<ValueType>) -> Value {
+    match hint {
+        Some(ValueType::Float) => raw
+            .as_f64()
+            .map(Value::Float)
+            .unwrap_or_else(|| Value::from_json(raw.clone())),
+        Some(ValueType::Int) => raw
+            .as_i64()
+            .map(Value::Int)
+            .unwrap_or_else(|| Value::from_json(raw.clone())),
+        Some(ValueType::Bool) => raw
+            .as_bool()
+            .map(Value::Bool)
+            .unwrap_or_else(|| Value::from_json(raw.clone())),
+        Some(ValueType::String) => raw
+            .as_str()
+            .map(|s| Value::String(s.to_owned()))
+            .unwrap_or_else(|| Value::from_json(raw.clone())),
+        _ => Value::from_json(raw.clone()),
+    }
+}
+
+/// Decode a HeliOS `<resource>.outputs` custom Daedalus pipeline JSON payload.
+///
+/// Expected schema from `helios-api`:
+/// ```json
+/// {
+///   "graph": "algae-tracker",
+///   "run_id": 7,
+///   "port": "algae_x",
+///   "type": "f64",
+///   "value": 0.42,
+///   "timestamp_ns": 123,
+///   "at_ms": 1765080000000,
+///   "ports": {
+///     "algae_x": { "type": "f64", "value": 0.42, "timestamp_ns": 123, "at_ms": 1765080000000 }
+///   }
+/// }
+/// ```
+#[must_use]
+pub fn decode_outputs_json(
     json: &serde_json::Value,
     sample_time_ns: u64,
     mount: Transform3d,
@@ -54,12 +120,24 @@ pub fn decode_detections_json(
         ..DecodedPipelineFrame::default()
     };
 
-    // Single-port event schema: {"graph": "...", "port": "...", "value": ...}
-    if let Some(port_name) = json.get("port").and_then(serde_json::Value::as_str)
+    let trigger_port = json.get("port").and_then(serde_json::Value::as_str);
+
+    // 1. Triggering single-port event: {"graph": "...", "port": "...", "type"?: "...", "value": ..., "timestamp_ns": ...}
+    if let Some(port_name) = trigger_port
         && let Some(val) = json.get("value")
     {
-        out.ports
-            .push((port_name.to_owned(), Value::from_json(val.clone())));
+        let hint = json
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .and_then(parse_value_type_hint);
+        let decoded_val = coerce_with_hint(val, hint);
+        out.ports.push(DecodedPortUpdate {
+            name: port_name.to_owned(),
+            value: decoded_val,
+            type_hint: hint,
+            timestamp_ns: out.timestamp_ns,
+            is_trigger: true,
+        });
         if let Some(pose) = parse_pose_estimate_value(val, out.timestamp_ns) {
             out.robot_pose = Some(pose);
         }
@@ -69,14 +147,68 @@ pub fn decode_detections_json(
         }
     }
 
-    // Multi-port maps: {"ports": {...}} or {"outputs": {...}}
+    // 2. Summary port map (`"ports"` or `"outputs"`):
+    //    Each entry may be an envelope `{ "type": "f64", "value": 0.42, "timestamp_ns": 123, "at_ms": ... }`
+    //    or a direct JSON value. Skip duplicating the triggering port if already emitted above.
     for map_key in ["ports", "outputs"] {
         if let Some(obj) = json.get(map_key).and_then(serde_json::Value::as_object) {
             for (k, v) in obj {
-                out.ports.push((k.clone(), Value::from_json(v.clone())));
+                if trigger_port == Some(k.as_str()) {
+                    continue;
+                }
+                let (decoded_val, hint, entry_ts) = if let Some(entry) = v.as_object()
+                    && entry.contains_key("value")
+                    && (entry.contains_key("type")
+                        || entry.contains_key("timestamp_ns")
+                        || entry.contains_key("at_ms"))
+                {
+                    let h = entry
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(parse_value_type_hint);
+                    let ts = entry
+                        .get("timestamp_ns")
+                        .and_then(serde_json::Value::as_u64)
+                        .filter(|&t| t > 0)
+                        .unwrap_or(out.timestamp_ns);
+                    let val = entry
+                        .get("value")
+                        .map_or(Value::Null, |raw| coerce_with_hint(raw, h));
+                    (val, h, ts)
+                } else {
+                    (Value::from_json(v.clone()), None, out.timestamp_ns)
+                };
+                out.ports.push(DecodedPortUpdate {
+                    name: k.clone(),
+                    value: decoded_val,
+                    type_hint: hint,
+                    timestamp_ns: entry_ts,
+                    is_trigger: trigger_port.is_none(),
+                });
             }
         }
     }
+
+    out
+}
+
+/// Parsed contents of a `<resource>.board_fast` payload (Linux & ESP32).
+#[derive(Clone, Debug, Default)]
+pub struct DecodedBoardFast {
+    pub timestamp_ns: u64,
+    pub imu: Option<ImuSample>,
+    pub scalars: Vec<(String, f64)>,
+    pub pipeline: Option<DecodedPipelineFrame>,
+}
+
+/// Decode a HeliOS `<resource>.detections` or custom Daedalus port JSON payload.
+#[must_use]
+pub fn decode_detections_json(
+    json: &serde_json::Value,
+    sample_time_ns: u64,
+    mount: Transform3d,
+) -> DecodedPipelineFrame {
+    let mut out = decode_outputs_json(json, sample_time_ns, mount);
 
     // Standard per-tag poses map keyed by tag ID
     let mut tag_poses: HashMap<i32, (Pose3d, f64)> = HashMap::new();
@@ -113,10 +245,13 @@ pub fn decode_detections_json(
                 out.tags.push(det);
             }
         }
-        out.ports.push((
-            "detections".to_owned(),
-            Value::from_json(serde_json::Value::Array(det_arr.clone())),
-        ));
+        out.ports.push(DecodedPortUpdate {
+            name: "detections".to_owned(),
+            value: Value::from_json(serde_json::Value::Array(det_arr.clone())),
+            type_hint: Some(ValueType::Json),
+            timestamp_ns: out.timestamp_ns,
+            is_trigger: true,
+        });
     }
 
     // Standard `robot_pose` object
@@ -140,8 +275,13 @@ pub fn decode_detections_json(
             }
             out.robot_pose = Some(est);
         }
-        out.ports
-            .push(("robot_pose".to_owned(), Value::from_json(rp.clone())));
+        out.ports.push(DecodedPortUpdate {
+            name: "robot_pose".to_owned(),
+            value: Value::from_json(rp.clone()),
+            type_hint: Some(ValueType::Json),
+            timestamp_ns: out.timestamp_ns,
+            is_trigger: true,
+        });
     }
 
     // Optional `map` and `depth` and numeric metadata ports
@@ -149,8 +289,13 @@ pub fn decode_detections_json(
         if let Some(v) = json.get(key)
             && !v.is_null()
         {
-            out.ports
-                .push((key.to_owned(), Value::from_json(v.clone())));
+            out.ports.push(DecodedPortUpdate {
+                name: key.to_owned(),
+                value: Value::from_json(v.clone()),
+                type_hint: None,
+                timestamp_ns: out.timestamp_ns,
+                is_trigger: true,
+            });
         }
     }
 
@@ -671,8 +816,45 @@ mod tests {
         let decoded = decode_detections_json(&raw, 0, Transform3d::identity());
         assert_eq!(decoded.graph.as_deref(), Some("algae-detector"));
         assert_eq!(decoded.ports.len(), 1);
-        assert_eq!(decoded.ports[0].0, "centroid_x");
-        assert_eq!(decoded.ports[0].1.as_f64(), Some(312.5));
+        assert_eq!(decoded.ports[0].name, "centroid_x");
+        assert_eq!(decoded.ports[0].value.as_f64(), Some(312.5));
+        assert!(decoded.ports[0].is_trigger);
+    }
+
+    #[test]
+    fn decodes_helios_outputs_topic_trigger_and_ports_summary() {
+        let raw = serde_json::json!({
+            "graph": "algae-tracker",
+            "run_id": 7,
+            "port": "algae_x",
+            "type": "f64",
+            "value": 0.42,
+            "timestamp_ns": 123,
+            "at_ms": 1765080000000_u64,
+            "ports": {
+                "algae_x": { "type": "f64", "value": 0.42, "timestamp_ns": 123, "at_ms": 1765080000000_u64 },
+                "algae_seen": { "type": "bool", "value": true, "timestamp_ns": 120, "at_ms": 1765080000000_u64 }
+            }
+        });
+        let decoded = decode_outputs_json(&raw, 0, Transform3d::identity());
+        assert_eq!(decoded.graph.as_deref(), Some("algae-tracker"));
+        assert_eq!(decoded.ports.len(), 2);
+
+        let trig = decoded.ports.iter().find(|p| p.name == "algae_x").unwrap();
+        assert!(trig.is_trigger);
+        assert_eq!(trig.type_hint, Some(ValueType::Float));
+        assert_eq!(trig.value.as_f64(), Some(0.42));
+        assert_eq!(trig.timestamp_ns, 123);
+
+        let other = decoded
+            .ports
+            .iter()
+            .find(|p| p.name == "algae_seen")
+            .unwrap();
+        assert!(!other.is_trigger);
+        assert_eq!(other.type_hint, Some(ValueType::Bool));
+        assert_eq!(other.value.as_bool(), Some(true));
+        assert_eq!(other.timestamp_ns, 120);
     }
 
     #[test]

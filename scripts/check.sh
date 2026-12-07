@@ -2,7 +2,9 @@
 # Full PDLib local & CI verification script:
 #   - cargo fmt, clippy (-D warnings), Rust workspace tests, pdlib-gen --check
 #   - release build of libpdlib.so for host (x86_64) & SystemCore ARM64 (aarch64-unknown-linux-gnu)
-#   - live execution of Rust, C11, C++20, Java JNI, and Python ctypes smoke tests against real libpdlib.so
+#   - live execution of Rust, C11, C++20, Python ctypes, and Java JNI smoke tests against real libpdlib.so
+#   - CMake install + downstream find_package(PDLib REQUIRED) / PDLib::pdlib consumer verification
+#   - Java pdlib-core.jar bundled native loader verification (+ Gradle :pdlib-core:jar :pdlib-wpilib:jar when gradle is present)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -33,7 +35,7 @@ gcc -std=c11 -Wall -Wextra -Werror \
     -o "$SCRATCH/c_smoke"
 "$SCRATCH/c_smoke"
 
-echo "=== 4. C++20 smoke test ==="
+echo "=== 4. C++20 smoke test & CMake PDLib::pdlib package test ==="
 g++ -std=c++20 -Wall -Wextra -Werror \
     -I"$ROOT/bindings/cpp/include" -I"$ROOT/bindings/c/include" \
     "$ROOT/examples/cpp/smoke.cpp" \
@@ -41,18 +43,59 @@ g++ -std=c++20 -Wall -Wextra -Werror \
     -o "$SCRATCH/cpp_smoke"
 "$SCRATCH/cpp_smoke"
 
-echo "=== 5. Python ctypes smoke test ==="
+if command -v cmake >/dev/null 2>&1; then
+    CMAKE_BUILD="$SCRATCH/cmake-pkg-build"
+    CMAKE_PREFIX="$SCRATCH/cmake-pkg-install"
+    CMAKE_CONSUMER_SRC="$SCRATCH/cmake-consumer-src"
+    CMAKE_CONSUMER_BUILD="$SCRATCH/cmake-consumer-build"
+    rm -rf "$CMAKE_BUILD" "$CMAKE_PREFIX" "$CMAKE_CONSUMER_SRC" "$CMAKE_CONSUMER_BUILD"
+    mkdir -p "$CMAKE_CONSUMER_SRC"
+
+    cmake -S "$ROOT/bindings/cpp" -B "$CMAKE_BUILD" \
+        -DCMAKE_INSTALL_PREFIX="$CMAKE_PREFIX" \
+        -DPDLIB_LIB_DIR="$TARGET_DIR/release"
+    cmake --install "$CMAKE_BUILD"
+
+    cat > "$CMAKE_CONSUMER_SRC/CMakeLists.txt" <<'EOF'
+cmake_minimum_required(VERSION 3.20)
+project(pdlib_consumer LANGUAGES CXX)
+find_package(PDLib REQUIRED)
+add_executable(consumer_smoke "${SMOKE_CPP}")
+target_link_libraries(consumer_smoke PRIVATE PDLib::pdlib)
+EOF
+    cmake -S "$CMAKE_CONSUMER_SRC" -B "$CMAKE_CONSUMER_BUILD" \
+        -DCMAKE_PREFIX_PATH="$CMAKE_PREFIX" \
+        -DSMOKE_CPP="$ROOT/examples/cpp/smoke.cpp" \
+        -DCMAKE_BUILD_RPATH="$TARGET_DIR/release"
+    cmake --build "$CMAKE_CONSUMER_BUILD"
+    "$CMAKE_CONSUMER_BUILD/consumer_smoke"
+fi
+
+echo "=== 5. Python ctypes smoke test + FRC example syntax check ==="
 PYTHONPATH="$ROOT/bindings/python" PDLIB_LIB_PATH="$HOST_SO" \
     python3 "$ROOT/examples/python/smoke.py"
+python3 -m py_compile "$ROOT/examples/frc/python/robot_vision_example.py"
 
-echo "=== 6. Java JNI smoke test ==="
+echo "=== 6. Java JNI smoke test + bundled pdlib-core.jar native loader test ==="
 if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
-    JAVA_OUT="$SCRATCH/java-classes"
-    rm -rf "$JAVA_OUT" && mkdir -p "$JAVA_OUT"
-    javac -d "$JAVA_OUT" \
-        $(find "$ROOT/bindings/java/pdlib-core/src/main/java" -name '*.java') \
+    JAVA_CORE="$SCRATCH/java-core"
+    JAVA_SMOKE="$SCRATCH/java-smoke"
+    rm -rf "$JAVA_CORE" "$JAVA_SMOKE" && mkdir -p "$JAVA_CORE/native/linuxx86-64" "$JAVA_SMOKE"
+    javac --release 17 -d "$JAVA_CORE" \
+        $(find "$ROOT/bindings/java/pdlib-core/src/main/java" -name '*.java')
+    cp "$HOST_SO" "$JAVA_CORE/native/linuxx86-64/libpdlib.so"
+    jar cf "$SCRATCH/pdlib-core-bundled.jar" -C "$JAVA_CORE" .
+    javac --release 17 -cp "$SCRATCH/pdlib-core-bundled.jar" -d "$JAVA_SMOKE" \
         "$ROOT/examples/java/SmokeTest.java"
-    java -Dpdlib.library.path="$HOST_SO" -cp "$JAVA_OUT" SmokeTest
+    # Run WITHOUT -Dpdlib.library.path or -Djava.library.path to verify bundled JAR native extraction!
+    java -cp "$SCRATCH/pdlib-core-bundled.jar:$JAVA_SMOKE" SmokeTest
+
+    if command -v gradle >/dev/null 2>&1; then
+        echo "=== 6b. Gradle :pdlib-core:jar + :pdlib-wpilib:jar (against WPILib wpimath-java) ==="
+        gradle --no-daemon -p "$ROOT/bindings/java" :pdlib-core:jar :pdlib-wpilib:jar
+        ls -lh "$ROOT/bindings/java/pdlib-core/build/libs/pdlib-core.jar" \
+               "$ROOT/bindings/java/pdlib-wpilib/build/libs/pdlib-wpilib.jar"
+    fi
 else
     echo "SKIP: javac/java not installed"
 fi

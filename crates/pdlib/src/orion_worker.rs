@@ -5,7 +5,9 @@
 //! reconnect with capped backoff, resource discovery, topic subscriptions, sample
 //! decoding, and synchronous action execution.
 
-use crate::decode::{decode_board_fast_json, decode_detections_json, decode_orion_field};
+use crate::decode::{
+    decode_board_fast_json, decode_detections_json, decode_orion_field, decode_outputs_json,
+};
 use crate::error::{Error, Result};
 use crate::runtime::Runtime;
 use crate::target::selector_matches;
@@ -352,10 +354,8 @@ fn attach_helios_topics(
     topics: &[String],
     subs: &mut HashMap<String, ActiveSub>,
 ) {
+    let mut candidates: Vec<(String, SubKind)> = Vec::new();
     for topic in topics {
-        if subs.contains_key(topic) {
-            continue;
-        }
         let kind = if topic.ends_with(".detections") {
             SubKind::HeliosDetections
         } else if topic.ends_with(".board_fast") {
@@ -368,17 +368,33 @@ fn attach_helios_topics(
         } else {
             continue;
         };
+        candidates.push((topic.clone(), kind));
+    }
+
+    // Proactively subscribe to `<resource>.outputs` for Linux HeliOS boards so custom Daedalus
+    // host output ports stream immediately (even if declared after initial discovery).
+    if !res_name.contains("esp32") {
+        let outputs_topic = format!("{res_name}.outputs");
+        if !candidates.iter().any(|(t, _)| t == &outputs_topic) {
+            candidates.push((outputs_topic, SubKind::HeliosOutputs));
+        }
+    }
+
+    for (topic, kind) in candidates {
+        if subs.contains_key(&topic) {
+            continue;
+        }
         let back = Back {
             within: Duration::ZERO,
             count: 1,
             after: None,
         };
         let sub = orion
-            .subscribe_back(topic, &back)
-            .or_else(|_| orion.subscribe(topic));
+            .subscribe_back(&topic, &back)
+            .or_else(|_| orion.subscribe(&topic));
         if let Ok(sub) = sub {
             subs.insert(
-                topic.clone(),
+                topic,
                 ActiveSub {
                     resource: res_name.to_owned(),
                     kind,
@@ -459,12 +475,21 @@ fn drain_subscription(
         let ts_ns = if ts_ns == 0 { raw_ts } else { ts_ns };
 
         match active.kind {
-            SubKind::HeliosDetections | SubKind::HeliosOutputs => {
+            SubKind::HeliosDetections => {
                 if let Ok(text) = std::str::from_utf8(sample.payload)
                     && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
                 {
                     let mount = runtime.mount_for(&active.resource);
                     let frame = decode_detections_json(&json, ts_ns, mount);
+                    runtime.route_pipeline_frame(endpoint, &active.resource, &frame);
+                }
+            }
+            SubKind::HeliosOutputs => {
+                if let Ok(text) = std::str::from_utf8(sample.payload)
+                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+                {
+                    let mount = runtime.mount_for(&active.resource);
+                    let frame = decode_outputs_json(&json, ts_ns, mount);
                     runtime.route_pipeline_frame(endpoint, &active.resource, &frame);
                 }
             }

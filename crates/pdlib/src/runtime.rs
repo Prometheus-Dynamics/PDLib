@@ -2,7 +2,8 @@
 //! optional configuration, and seamless live/simulated backend switching.
 
 use crate::decode::{
-    DecodedBoardFast, DecodedPipelineFrame, parse_pose_estimate_value, parse_tags_value,
+    DecodedBoardFast, DecodedPipelineFrame, DecodedPortUpdate, parse_pose_estimate_value,
+    parse_tags_value,
 };
 use crate::error::{Error, Result};
 use crate::orion_worker::{EndpointHandle, WorkerAction};
@@ -135,25 +136,62 @@ impl PipelineState {
         mount: Transform3d,
         stale: Duration,
     ) {
+        let update = DecodedPortUpdate {
+            name: port.to_owned(),
+            type_hint: Some(value.value_type()),
+            value,
+            timestamp_ns,
+            is_trigger: true,
+        };
+        self.publish_port_update(&update, mount, stale);
+    }
+
+    pub fn publish_port_update(
+        &self,
+        update: &DecodedPortUpdate,
+        mount: Transform3d,
+        stale: Duration,
+    ) {
+        let vt = update
+            .type_hint
+            .unwrap_or_else(|| update.value.value_type());
         if let Ok(mut pt) = self.port_types.write() {
-            pt.insert(port.to_owned(), value.value_type());
+            pt.insert(update.name.clone(), vt);
         }
-        let slot = self.output_slot(port, stale);
-        slot.publish(value.clone(), timestamp_ns);
+        let slot = self.output_slot(&update.name, stale);
+
+        // Preserve strict per-port `sequence()` / `has_updated()` independence when processing
+        // summary entries from `<resource>.outputs`'s `"ports"` map.
+        let should_publish = if update.is_trigger {
+            true
+        } else {
+            match slot.latest() {
+                None => true,
+                Some(prev) => {
+                    (update.timestamp_ns > 0 && update.timestamp_ns > prev.timestamp_ns)
+                        || prev.value != update.value
+                }
+            }
+        };
+        if !should_publish {
+            return;
+        }
+
+        slot.publish(update.value.clone(), update.timestamp_ns);
 
         // Update any typed pose_on(port) / april_tags_on(port) bindings.
-        let json = value.as_json();
+        let json = update.value.as_json();
         if let Ok(poses) = self.custom_poses.read()
-            && let Some(pslot) = poses.get(port)
-            && let Some(est) = parse_pose_estimate_value(&json, timestamp_ns)
+            && let Some(pslot) = poses.get(&update.name)
+            && let Some(est) = parse_pose_estimate_value(&json, update.timestamp_ns)
         {
-            pslot.publish(est, timestamp_ns);
+            pslot.publish(est, update.timestamp_ns);
         }
         if let Ok(tags) = self.custom_tags.read()
-            && let Some(tslot) = tags.get(port)
+            && let Some(tslot) = tags.get(&update.name)
             && let Some(det) = parse_tags_value(&json, mount)
         {
-            tslot.publish(det, timestamp_ns);
+            tslot.publish(det, update.timestamp_ns);
         }
     }
 
@@ -639,8 +677,8 @@ impl Runtime {
             if frame.has_detections {
                 state.tags.publish(frame.tags.clone(), frame.timestamp_ns);
             }
-            for (port, val) in &frame.ports {
-                state.publish_port(port, val.clone(), frame.timestamp_ns, mount, stale);
+            for update in &frame.ports {
+                state.publish_port_update(update, mount, stale);
             }
         }
     }

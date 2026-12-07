@@ -15,7 +15,7 @@ concurrency:
 
 jobs:
   check:
-    name: Build, Bindings, Smoke Tests & ARM64 Cross-Compile
+    name: Build, Bindings, Packaging, Smoke Tests & ARM64 Cross-Compile
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -30,10 +30,15 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.12
+
       - name: Install aarch64 cross-compiler and JDK
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross openjdk-21-jdk-headless
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross openjdk-21-jdk-headless cmake
 
       - name: Run full check suite
         run: ./scripts/check.sh
