@@ -1233,6 +1233,8 @@ base {{
 dependencies {{
     api project(':pdlib-core')
     compileOnly "edu.wpi.first.wpimath:wpimath-java:${{wpilibVersion}}"
+    compileOnly "edu.wpi.first.wpiunits:wpiunits-java:${{wpilibVersion}}"
+    compileOnly "com.fasterxml.jackson.core:jackson-annotations:2.18.2"
 }}
 
 jar {{
