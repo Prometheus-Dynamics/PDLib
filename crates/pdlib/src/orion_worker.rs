@@ -20,6 +20,8 @@ use orion::{Address, Identity, Options, Orion, Patience, Roles};
 use orion_msg_topics::Declare;
 use orion_wire::Decode;
 use std::collections::{HashMap, HashSet};
+use std::fmt::NumBuffer;
+use std::mem::DropGuard;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -168,7 +170,7 @@ fn worker_loop(
     rx: mpsc::Receiver<WorkerMsg>,
     connected: Arc<AtomicBool>,
     conn_notify: Arc<(Mutex<bool>, Condvar)>,
-) {
+) -> ! {
     let mut backoff = Duration::from_millis(200);
     let max_backoff = Duration::from_secs(5);
     let mut wanted_lemnos: HashSet<String> = HashSet::new();
@@ -231,6 +233,10 @@ fn worker_loop(
 
         backoff = Duration::from_millis(200);
         set_conn(&connected, &conn_notify, &runtime, &endpoint, true);
+        // Unconditionally mark disconnected whenever this session loop exits (break or unwind).
+        let _conn_guard = DropGuard::new((), |()| {
+            set_conn(&connected, &conn_notify, &runtime, &endpoint, false);
+        });
 
         let mut subs: HashMap<String, ActiveSub> = HashMap::new();
         let mut helios_resources: Vec<String> = Vec::new();
@@ -328,7 +334,7 @@ fn worker_loop(
             }
         }
 
-        set_conn(&connected, &conn_notify, &runtime, &endpoint, false);
+        drop(_conn_guard);
         thread::sleep(backoff);
     }
 }
@@ -631,12 +637,21 @@ fn handle_action(
                 .parse()
                 .map_err(|e| Error::InvalidArgument(format!("bad resource {res}: {e}")))?;
             let action_name = format!("{res}.set");
-            let val_str = match &value {
-                Value::Bool(b) => b.to_string(),
-                Value::Int(i) => i.to_string(),
-                Value::Float(f) => f.to_string(),
-                Value::String(s) => s.clone(),
-                other => other.as_json().to_string(),
+            let mut int_buf = NumBuffer::new();
+            let owned_val;
+            let val_str: &str = match &value {
+                Value::Bool(true) => "true",
+                Value::Bool(false) => "false",
+                Value::Int(i) => i.format_into(&mut int_buf),
+                Value::String(s) => s.as_str(),
+                Value::Float(f) => {
+                    owned_val = f.to_string();
+                    &owned_val
+                }
+                other => {
+                    owned_val = other.as_json().to_string();
+                    &owned_val
+                }
             };
             let arg_text = format!("{field} {val_str}");
             let mut run = orion

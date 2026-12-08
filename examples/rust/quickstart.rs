@@ -5,6 +5,7 @@ use pdlib::{
     Color, Imu, ImuSample, LedPattern, LedRing, Pipeline, Pose3d, PoseEstimate, Quaternion, Raze,
     Sensor, SignalError, Vec3, use_simulated,
 };
+use std::assert_matches;
 use std::time::Duration;
 
 fn main() {
@@ -27,10 +28,10 @@ fn main() {
     let bus_v = power.scalar("bus_voltage");
 
     // Checked fail-loud read before any frame arrives:
-    assert!(matches!(
+    assert_matches!(
         algae_x.refresh().require_f64(),
         Err(SignalError::Missing { .. })
-    ));
+    );
     assert!(!algae_x.is_present());
 
     // Simulate incoming hardware frames:

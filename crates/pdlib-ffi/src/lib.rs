@@ -1795,4 +1795,17 @@ mod tests {
             pdlib_raze_free(raze);
         }
     }
+
+    #[test]
+    fn ffi_slice_raw_stride_and_vec_parts_match_c_abi() {
+        let tags = vec![PdTagDetection::default(); 4];
+        let (ptr, len, cap) = tags.into_raw_parts();
+        let raw_slice: *const [PdTagDetection] = std::ptr::slice_from_raw_parts(ptr, len);
+        // SAFETY: `raw_slice` points to `len` contiguous `PdTagDetection` items from `Vec`.
+        let total_bytes = unsafe { std::mem::size_of_val_raw(raw_slice) };
+        assert_eq!(total_bytes, 4 * 216);
+        // SAFETY: Exact `(ptr, len, cap)` produced by `Vec::into_raw_parts` above.
+        let rebuilt = unsafe { Vec::from_raw_parts(ptr, len, cap) };
+        assert_eq!(rebuilt.len(), 4);
+    }
 }

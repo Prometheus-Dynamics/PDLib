@@ -53,6 +53,7 @@ pub fn refresh_all(signals: &[&dyn Refreshable]) -> Vec<SignalStatus> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::assert_matches;
     use std::sync::Mutex;
 
     // Serialize tests that touch the process-global simulated runtime.
@@ -280,10 +281,7 @@ mod tests {
         // Before any sample arrives: Missing error, not present, infinite age.
         assert!(!cx.is_present());
         assert!(cx.age_seconds().is_infinite());
-        assert!(matches!(
-            cx.refresh().require_f64(),
-            Err(SignalError::Missing { .. })
-        ));
+        assert_matches!(cx.refresh().require_f64(), Err(SignalError::Missing { .. }));
         assert!(!cx.has_updated());
         assert_eq!(cx.sequence(), 0);
 
@@ -328,27 +326,27 @@ mod tests {
             "algae",
             5_020_000_000,
         );
-        assert!(matches!(
+        assert_matches!(
             label.refresh().require_f64(),
             Err(SignalError::TypeMismatch {
                 expected: "f64",
                 ..
             })
-        ));
+        );
         assert_eq!(label.require_string().unwrap(), "algae");
 
         // Stale window check fails loudly with Stale.
-        assert!(matches!(
+        assert_matches!(
             cx.require_within(std::time::Duration::ZERO),
             Err(SignalError::Stale { .. })
-        ));
+        );
 
         // Disconnected fails loudly with Disconnected.
         sim.set_connected("raze-front", false);
-        assert!(matches!(
+        assert_matches!(
             cx.refresh().require_f64(),
             Err(SignalError::Disconnected { .. })
-        ));
+        );
     }
 
     #[test]

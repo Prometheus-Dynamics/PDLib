@@ -20,6 +20,7 @@ use pdlib::{
     SignalStatus, Transform3d, Value, Vec3,
 };
 use std::ffi::{CStr, CString};
+use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -38,12 +39,15 @@ unsafe fn jstring_to_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
     if chars.is_null() {
         return None;
     }
-    // SAFETY: JVM guarantees NUL-terminated modified UTF-8 until released.
-    let out = unsafe { CStr::from_ptr(chars) }
+    // Guarantee `ReleaseStringUTFChars` runs even if allocating/converting `String` unwinds.
+    let chars = DropGuard::new(chars, |ptr| {
+        // SAFETY: Matches `GetStringUTFChars` on the same valid `JNIEnv` and `jstring`.
+        unsafe { (vtable.ReleaseStringUTFChars)(env, s, ptr) };
+    });
+    // SAFETY: JVM guarantees NUL-terminated modified UTF-8 until `chars` drops.
+    let out = unsafe { CStr::from_ptr(*chars) }
         .to_string_lossy()
         .into_owned();
-    // SAFETY: Matches GetStringUTFChars.
-    unsafe { (vtable.ReleaseStringUTFChars)(env, s, chars) };
     Some(out)
 }
 

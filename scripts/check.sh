@@ -14,8 +14,9 @@ TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 SCRATCH="$TARGET_DIR/smoke"
 mkdir -p "$SCRATCH"
 
-echo "=== 1. Rust fmt, clippy, workspace tests, pdlib-gen --check ==="
+echo "=== 1. Rust fmt, clippy, unused-crate-dependencies, workspace tests, pdlib-gen --check ==="
 cargo fmt --all -- --check
+RUSTFLAGS="${RUSTFLAGS:-} -D unused-crate-dependencies" cargo check --workspace --lib --bins
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo run -p pdlib-gen -- --check
