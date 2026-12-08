@@ -7,6 +7,8 @@ public enum SignalStatus {
     DISCONNECTED(2),
     NOT_AVAILABLE(3);
 
+    private static final SignalStatus[] BY_CODE = values();
+
     public final int code;
 
     SignalStatus(int code) {
@@ -14,10 +16,8 @@ public enum SignalStatus {
     }
 
     public static SignalStatus fromCode(int code) {
-        for (SignalStatus s : values()) {
-            if (s.code == code) {
-                return s;
-            }
+        if (code >= 0 && code < BY_CODE.length) {
+            return BY_CODE[code];
         }
         return NOT_AVAILABLE;
     }

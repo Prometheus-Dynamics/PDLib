@@ -3,6 +3,9 @@ package ca.pd.lib.internal;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -92,6 +95,14 @@ public final class PdlibNative {
         return "libpdlib.so";
     }
 
+    public static ByteBuffer encodeUtf8Direct(String s) {
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
+        buf.put(bytes);
+        buf.flip();
+        return buf;
+    }
+
     public static native int abiMajor();
     public static native int abiMinor();
 
@@ -103,6 +114,7 @@ public final class PdlibNative {
     public static native void razeFree(long handle);
     public static native long razePipeline(long handle, String name);
     public static native int razePose(long handle, double[] outDoubles, long[] outLongs);
+    public static native int razePoseDirect(long handle, ByteBuffer outBuf);
     public static native boolean razeHasTag(long handle, int tagId);
     public static native int razeSwitchPipeline(long handle, String name);
     public static native int razeSetMount(
@@ -113,9 +125,14 @@ public final class PdlibNative {
     public static native long pipelineNew(String target, String name);
     public static native void pipelineFree(long handle);
     public static native int pipelinePose(long handle, double[] outDoubles, long[] outLongs);
+    public static native int pipelinePoseDirect(long handle, ByteBuffer outBuf);
     public static native int pipelinePoseOn(long handle, String port, double[] outDoubles, long[] outLongs);
+    public static native int pipelinePoseOnDirect(long handle, ByteBuffer portUtf8, ByteBuffer outBuf);
     public static native String pipelineOutputJson(
         long handle, String port, double[] outDoubles, long[] outLongs
+    );
+    public static native String pipelineOutputDirect(
+        long handle, ByteBuffer portUtf8, ByteBuffer outBuf
     );
     public static native String pipelinePortsJson(long handle);
     public static native int pipelineSetParamJson(long handle, String key, String valueJson);
@@ -124,6 +141,7 @@ public final class PdlibNative {
     public static native long imuNew(String target);
     public static native void imuFree(long handle);
     public static native int imuSample(long handle, double[] outDoubles, long[] outLongs);
+    public static native int imuSampleDirect(long handle, ByteBuffer outBuf);
     public static native int imuZeroYaw(long handle);
 
     public static native long ledNew(String target);
@@ -133,6 +151,7 @@ public final class PdlibNative {
     public static native long sensorNew(String target);
     public static native void sensorFree(long handle);
     public static native int sensorScalar(long handle, String field, double[] outVal, long[] outLongs);
+    public static native int sensorScalarDirect(long handle, ByteBuffer fieldUtf8, ByteBuffer outBuf);
 
     public static native int simInjectPose(
         String target,

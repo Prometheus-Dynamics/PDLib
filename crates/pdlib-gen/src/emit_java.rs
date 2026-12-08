@@ -126,6 +126,9 @@ package ca.pd.lib.internal;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -215,6 +218,14 @@ public final class PdlibNative {{
         return "libpdlib.so";
     }}
 
+    public static ByteBuffer encodeUtf8Direct(String s) {{
+        byte[] bytes = s.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocateDirect(bytes.length).order(ByteOrder.nativeOrder());
+        buf.put(bytes);
+        buf.flip();
+        return buf;
+    }}
+
     public static native int abiMajor();
     public static native int abiMinor();
 
@@ -226,6 +237,7 @@ public final class PdlibNative {{
     public static native void razeFree(long handle);
     public static native long razePipeline(long handle, String name);
     public static native int razePose(long handle, double[] outDoubles, long[] outLongs);
+    public static native int razePoseDirect(long handle, ByteBuffer outBuf);
     public static native boolean razeHasTag(long handle, int tagId);
     public static native int razeSwitchPipeline(long handle, String name);
     public static native int razeSetMount(
@@ -236,9 +248,14 @@ public final class PdlibNative {{
     public static native long pipelineNew(String target, String name);
     public static native void pipelineFree(long handle);
     public static native int pipelinePose(long handle, double[] outDoubles, long[] outLongs);
+    public static native int pipelinePoseDirect(long handle, ByteBuffer outBuf);
     public static native int pipelinePoseOn(long handle, String port, double[] outDoubles, long[] outLongs);
+    public static native int pipelinePoseOnDirect(long handle, ByteBuffer portUtf8, ByteBuffer outBuf);
     public static native String pipelineOutputJson(
         long handle, String port, double[] outDoubles, long[] outLongs
+    );
+    public static native String pipelineOutputDirect(
+        long handle, ByteBuffer portUtf8, ByteBuffer outBuf
     );
     public static native String pipelinePortsJson(long handle);
     public static native int pipelineSetParamJson(long handle, String key, String valueJson);
@@ -247,6 +264,7 @@ public final class PdlibNative {{
     public static native long imuNew(String target);
     public static native void imuFree(long handle);
     public static native int imuSample(long handle, double[] outDoubles, long[] outLongs);
+    public static native int imuSampleDirect(long handle, ByteBuffer outBuf);
     public static native int imuZeroYaw(long handle);
 
     public static native long ledNew(String target);
@@ -256,6 +274,7 @@ public final class PdlibNative {{
     public static native long sensorNew(String target);
     public static native void sensorFree(long handle);
     public static native int sensorScalar(long handle, String field, double[] outVal, long[] outLongs);
+    public static native int sensorScalarDirect(long handle, ByteBuffer fieldUtf8, ByteBuffer outBuf);
 
     public static native int simInjectPose(
         String target,
@@ -381,6 +400,8 @@ public enum SignalStatus {{
     DISCONNECTED(2),
     NOT_AVAILABLE(3);
 
+    private static final SignalStatus[] BY_CODE = values();
+
     public final int code;
 
     SignalStatus(int code) {{
@@ -388,10 +409,8 @@ public enum SignalStatus {{
     }}
 
     public static SignalStatus fromCode(int code) {{
-        for (SignalStatus s : values()) {{
-            if (s.code == code) {{
-                return s;
-            }}
+        if (code >= 0 && code < BY_CODE.length) {{
+            return BY_CODE[code];
         }}
         return NOT_AVAILABLE;
     }}
@@ -522,6 +541,41 @@ public final class PoseEstimate {{
             SignalStatus.fromCode((int) l[2])
         );
     }}
+
+    static PoseEstimate fromDirect(java.nio.ByteBuffer b, PoseEstimate prev) {{
+        long seq = b.getLong(168);
+        double age = b.getDouble(136);
+        SignalStatus st = SignalStatus.fromCode((int) b.getLong(160));
+        if (prev != null && prev.sequence == seq && seq > 0) {{
+            return new PoseEstimate(
+                prev.pose,
+                prev.timestampNs,
+                age,
+                seq,
+                prev.latencyS,
+                prev.tagCount,
+                prev.avgTagDistM,
+                prev.avgTagArea,
+                prev.ambiguity,
+                st
+            );
+        }}
+        return new PoseEstimate(
+            new Pose3d(
+                b.getDouble(0), b.getDouble(8), b.getDouble(16),
+                b.getDouble(24), b.getDouble(32), b.getDouble(40), b.getDouble(48)
+            ),
+            b.getLong(144),
+            age,
+            seq,
+            b.getDouble(56),
+            (int) b.getLong(152),
+            b.getDouble(64),
+            b.getDouble(72),
+            b.getDouble(80),
+            st
+        );
+    }}
 }}
 "#
     )
@@ -557,6 +611,38 @@ public final class ImuSample {{
         this.sequence = l[2];
     }}
 
+    static ImuSample fromDirect(java.nio.ByteBuffer b) {{
+        return new ImuSample(
+            b.getDouble(0), b.getDouble(8), b.getDouble(16), b.getDouble(24),
+            b.getDouble(32), b.getDouble(40), b.getDouble(48),
+            b.getDouble(56), b.getDouble(64), b.getDouble(72),
+            b.getDouble(80), b.getDouble(88), b.getDouble(96),
+            b.getDouble(104), b.getDouble(112), b.getDouble(120),
+            b.getDouble(128), b.getDouble(136), b.getDouble(144),
+            b.getLong(152),
+            SignalStatus.fromCode((int) b.getLong(160)),
+            b.getLong(168)
+        );
+    }}
+
+    private ImuSample(
+        double qw, double qx, double qy, double qz,
+        double rollRad, double pitchRad, double yawRad,
+        double accelX, double accelY, double accelZ,
+        double gyroX, double gyroY, double gyroZ,
+        double magX, double magY, double magZ,
+        double temperatureC, double rateHz, double ageSeconds,
+        long timestampNs, SignalStatus status, long sequence
+    ) {{
+        this.qw = qw; this.qx = qx; this.qy = qy; this.qz = qz;
+        this.rollRad = rollRad; this.pitchRad = pitchRad; this.yawRad = yawRad;
+        this.accelX = accelX; this.accelY = accelY; this.accelZ = accelZ;
+        this.gyroX = gyroX; this.gyroY = gyroY; this.gyroZ = gyroZ;
+        this.magX = magX; this.magY = magY; this.magZ = magZ;
+        this.temperatureC = temperatureC; this.rateHz = rateHz; this.ageSeconds = ageSeconds;
+        this.timestampNs = timestampNs; this.status = status; this.sequence = sequence;
+    }}
+
     public boolean isFresh() {{
         return status == SignalStatus.OK;
     }}
@@ -571,21 +657,22 @@ fn emit_pose_signal_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for a pipeline's pose output. */
 public final class PoseSignal {{
     private final long handle;
-    private final String port;
+    private final ByteBuffer portUtf8;
     private final boolean isRaze;
-    private final double[] doubles = new double[18];
-    private final long[] longs = new long[4];
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((18 + 4) * 8).order(ByteOrder.nativeOrder());
     private PoseEstimate cached;
     private long lastSequence = 0;
     private boolean updated = false;
 
     PoseSignal(long handle, String port, boolean isRaze) {{
         this.handle = handle;
-        this.port = port;
+        this.portUtf8 = (port != null && !port.isEmpty()) ? PdlibNative.encodeUtf8Direct(port) : null;
         this.isRaze = isRaze;
     }}
 
@@ -599,13 +686,13 @@ public final class PoseSignal {{
 
     private PoseEstimate readNow() {{
         if (isRaze) {{
-            PdlibNative.razePose(handle, doubles, longs);
-        }} else if (port == null || port.isEmpty()) {{
-            PdlibNative.pipelinePose(handle, doubles, longs);
+            PdlibNative.razePoseDirect(handle, directBuf);
+        }} else if (portUtf8 == null) {{
+            PdlibNative.pipelinePoseDirect(handle, directBuf);
         }} else {{
-            PdlibNative.pipelinePoseOn(handle, port, doubles, longs);
+            PdlibNative.pipelinePoseOnDirect(handle, portUtf8, directBuf);
         }}
-        return PoseEstimate.fromBuffers(doubles, longs);
+        return PoseEstimate.fromDirect(directBuf, cached);
     }}
 
     private PoseEstimate active() {{
@@ -655,21 +742,31 @@ fn emit_port_signal_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.OptionalDouble;
 
 /** Chainable per-signal handle for any custom Daedalus output port. */
 public final class PortSignal {{
+    private static final int VAL_NULL = 0;
+    private static final int VAL_BOOL = 1;
+    private static final int VAL_INT = 2;
+    private static final int VAL_FLOAT = 3;
+
     private final long pipelineHandle;
     private final String port;
-    private final double[] doubles = new double[1];
-    private final long[] longs = new long[4];
+    private final ByteBuffer portUtf8;
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 
     private int valueType = 0;
     private SignalStatus status = SignalStatus.NOT_AVAILABLE;
     private long timestampNs = 0;
     private double ageSeconds = Double.POSITIVE_INFINITY;
     private long sequence = 0;
-    private String json = "null";
+    private double floatVal = 0.0;
+    private long intVal = 0;
+    private boolean boolVal = false;
+    private String json = null;
 
     private long lastSequence = 0;
     private boolean updated = false;
@@ -678,6 +775,7 @@ public final class PortSignal {{
     PortSignal(long pipelineHandle, String port) {{
         this.pipelineHandle = pipelineHandle;
         this.port = port;
+        this.portUtf8 = PdlibNative.encodeUtf8Direct(port);
     }}
 
     public PortSignal refresh() {{
@@ -689,13 +787,16 @@ public final class PortSignal {{
     }}
 
     private void readIntoFields() {{
-        String raw = PdlibNative.pipelineOutputJson(pipelineHandle, port, doubles, longs);
-        this.valueType = (int) longs[0];
-        this.status = SignalStatus.fromCode((int) longs[1]);
-        this.timestampNs = longs[2];
-        this.sequence = longs[3];
-        this.ageSeconds = doubles[0];
-        this.json = raw == null ? "null" : raw;
+        String raw = PdlibNative.pipelineOutputDirect(pipelineHandle, portUtf8, directBuf);
+        this.ageSeconds = directBuf.getDouble(0);
+        this.floatVal = directBuf.getDouble(8);
+        this.valueType = (int) directBuf.getLong(16);
+        this.status = SignalStatus.fromCode((int) directBuf.getLong(24));
+        this.timestampNs = directBuf.getLong(32);
+        this.sequence = directBuf.getLong(40);
+        this.intVal = directBuf.getLong(48);
+        this.boolVal = directBuf.getLong(56) != 0;
+        this.json = raw;
     }}
 
     private void ensureLoaded() {{
@@ -720,6 +821,13 @@ public final class PortSignal {{
     public OptionalDouble asDouble() {{
         ensureLoaded();
         if (sequence == 0) return OptionalDouble.empty();
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {{
+            return OptionalDouble.of(floatVal);
+        }}
+        if (valueType == VAL_NULL || valueType == VAL_BOOL) {{
+            return OptionalDouble.empty();
+        }}
+        if (json == null) return OptionalDouble.empty();
         try {{
             return OptionalDouble.of(Double.parseDouble(json.trim()));
         }} catch (NumberFormatException e) {{
@@ -728,6 +836,11 @@ public final class PortSignal {{
     }}
 
     public double asDouble(double fallback) {{
+        ensureLoaded();
+        if (sequence == 0) return fallback;
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {{
+            return floatVal;
+        }}
         return asDouble().orElse(fallback);
     }}
 
@@ -735,33 +848,60 @@ public final class PortSignal {{
 
     public double asDoubleOrThrow(double maxAgeSeconds) {{
         requireFresh(maxAgeSeconds);
-        try {{
-            return Double.parseDouble(json.trim());
-        }} catch (NumberFormatException e) {{
-            throw new SignalException(status, "port '" + port + "' type mismatch: expected double, got " + json);
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {{
+            return floatVal;
         }}
+        if (json != null) {{
+            try {{
+                return Double.parseDouble(json.trim());
+            }} catch (NumberFormatException ignored) {{
+            }}
+        }}
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected double, got " + asJson());
     }}
 
     public long asLongOrThrow() {{
         requireFresh(-1.0);
-        try {{
-            return Long.parseLong(json.trim());
-        }} catch (NumberFormatException e) {{
-            throw new SignalException(status, "port '" + port + "' type mismatch: expected long, got " + json);
+        if (valueType == VAL_INT) {{
+            return intVal;
         }}
+        if (json != null) {{
+            try {{
+                return Long.parseLong(json.trim());
+            }} catch (NumberFormatException ignored) {{
+            }}
+        }}
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected long, got " + asJson());
     }}
 
     public boolean asBooleanOrThrow() {{
         requireFresh(-1.0);
-        String t = json.trim();
-        if ("true".equalsIgnoreCase(t)) return true;
-        if ("false".equalsIgnoreCase(t)) return false;
-        throw new SignalException(status, "port '" + port + "' type mismatch: expected boolean, got " + json);
+        if (valueType == VAL_BOOL) {{
+            return boolVal;
+        }}
+        if (json != null) {{
+            String t = json.trim();
+            if ("true".equalsIgnoreCase(t)) return true;
+            if ("false".equalsIgnoreCase(t)) return false;
+        }}
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected boolean, got " + asJson());
     }}
 
     public String asJson() {{
         ensureLoaded();
-        return json;
+        if (json != null) {{
+            return json;
+        }}
+        switch (valueType) {{
+            case VAL_BOOL:
+                return boolVal ? "true" : "false";
+            case VAL_INT:
+                return Long.toString(intVal);
+            case VAL_FLOAT:
+                return Double.toString(floatVal);
+            default:
+                return "null";
+        }}
     }}
 
     public double ageSeconds() {{ ensureLoaded(); return ageSeconds; }}
@@ -787,12 +927,13 @@ fn emit_imu_signal_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for an IMU stream. */
 public final class ImuSignal {{
     private final long handle;
-    private final double[] doubles = new double[19];
-    private final long[] longs = new long[3];
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((19 + 3) * 8).order(ByteOrder.nativeOrder());
     private ImuSample cached;
     private long lastSequence = 0;
     private boolean updated = false;
@@ -810,8 +951,8 @@ public final class ImuSignal {{
     }}
 
     private ImuSample readNow() {{
-        PdlibNative.imuSample(handle, doubles, longs);
-        return new ImuSample(doubles, longs);
+        PdlibNative.imuSampleDirect(handle, directBuf);
+        return ImuSample.fromDirect(directBuf);
     }}
 
     private ImuSample active() {{ return cached != null ? cached : readNow(); }}
@@ -842,13 +983,15 @@ fn emit_scalar_signal_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for a dynamic Lemnos sensor scalar field. */
 public final class ScalarSignal {{
     private final long handle;
     private final String field;
-    private final double[] vals = new double[2];
-    private final long[] longs = new long[3];
+    private final ByteBuffer fieldUtf8;
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((2 + 3) * 8).order(ByteOrder.nativeOrder());
     private double value = 0.0;
     private double ageSeconds = Double.POSITIVE_INFINITY;
     private long timestampNs = 0;
@@ -861,6 +1004,7 @@ public final class ScalarSignal {{
     ScalarSignal(long handle, String field) {{
         this.handle = handle;
         this.field = field;
+        this.fieldUtf8 = PdlibNative.encodeUtf8Direct(field);
     }}
 
     public ScalarSignal refresh() {{
@@ -872,12 +1016,12 @@ public final class ScalarSignal {{
     }}
 
     private void readNow() {{
-        PdlibNative.sensorScalar(handle, field, vals, longs);
-        this.value = vals[0];
-        this.ageSeconds = vals[1];
-        this.timestampNs = longs[0];
-        this.status = SignalStatus.fromCode((int) longs[1]);
-        this.sequence = longs[2];
+        PdlibNative.sensorScalarDirect(handle, fieldUtf8, directBuf);
+        this.value = directBuf.getDouble(0);
+        this.ageSeconds = directBuf.getDouble(8);
+        this.timestampNs = directBuf.getLong(16);
+        this.status = SignalStatus.fromCode((int) directBuf.getLong(24));
+        this.sequence = directBuf.getLong(32);
     }}
 
     private void ensureLoaded() {{ if (!refreshed) readNow(); }}

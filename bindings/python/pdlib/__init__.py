@@ -42,6 +42,24 @@ class ValueType(enum.IntEnum):
     JSON = 7
 
 
+_STATUS_BY_CODE = (
+    SignalStatus.OK,
+    SignalStatus.STALE,
+    SignalStatus.DISCONNECTED,
+    SignalStatus.NOT_AVAILABLE,
+)
+_VALTYPE_BY_CODE = (
+    ValueType.NULL,
+    ValueType.BOOL,
+    ValueType.INT,
+    ValueType.FLOAT,
+    ValueType.STRING,
+    ValueType.FLOAT_ARRAY,
+    ValueType.BYTES,
+    ValueType.JSON,
+)
+
+
 class SignalError(RuntimeError):
     """Fail-loud error raised when a signal is missing, stale, disconnected, or mismatched."""
 
@@ -50,14 +68,14 @@ class SignalError(RuntimeError):
         self.kind = kind
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Vec3:
     x: float = 0.0
     y: float = 0.0
     z: float = 0.0
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Quaternion:
     w: float = 1.0
     x: float = 0.0
@@ -72,7 +90,7 @@ class Quaternion:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Pose3d:
     x: float = 0.0
     y: float = 0.0
@@ -87,7 +105,7 @@ class Pose3d:
         return Quaternion(self.qw, self.qx, self.qy, self.qz).yaw_rad
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class PoseEstimate:
     pose: Pose3d
     timestamp_ns: int
@@ -109,7 +127,7 @@ class PoseEstimate:
         return self.status == SignalStatus.OK
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ImuSample:
     orientation: Quaternion
     accel: Vec3
@@ -145,26 +163,45 @@ def _require_fresh(status: SignalStatus, age_s: float, seq: int, max_age_s: floa
         raise SignalError("stale", f"{name} is stale (age={age_s:.3f}s)")
 
 
-def _pose_from_c(c: PdPoseEstimate) -> PoseEstimate:
+def _pose_from_c(c: PdPoseEstimate, prev: PoseEstimate | None = None) -> PoseEstimate:
+    seq = c.sequence
+    st_code = c.status
+    st = _STATUS_BY_CODE[st_code] if 0 <= st_code < 4 else SignalStatus.NOT_AVAILABLE
+    if prev is not None and prev.sequence == seq and seq > 0:
+        return PoseEstimate(
+            pose=prev.pose,
+            timestamp_ns=prev.timestamp_ns,
+            age_seconds=c.age_s,
+            sequence=seq,
+            latency_s=prev.latency_s,
+            tag_count=prev.tag_count,
+            avg_tag_dist_m=prev.avg_tag_dist_m,
+            avg_tag_area=prev.avg_tag_area,
+            ambiguity=prev.ambiguity,
+            status=st,
+        )
+    p = c.pose
+    t = p.translation
+    r = p.rotation
     return PoseEstimate(
         pose=Pose3d(
-            x=c.pose.translation.x,
-            y=c.pose.translation.y,
-            z=c.pose.translation.z,
-            qw=c.pose.rotation.w,
-            qx=c.pose.rotation.x,
-            qy=c.pose.rotation.y,
-            qz=c.pose.rotation.z,
+            x=t.x,
+            y=t.y,
+            z=t.z,
+            qw=r.w,
+            qx=r.x,
+            qy=r.y,
+            qz=r.z,
         ),
         timestamp_ns=c.timestamp_ns,
         age_seconds=c.age_s,
-        sequence=c.sequence,
+        sequence=seq,
         latency_s=c.latency_s,
         tag_count=c.tag_count,
         avg_tag_dist_m=c.avg_tag_dist_m,
         avg_tag_area=c.avg_tag_area,
         ambiguity=c.ambiguity,
-        status=SignalStatus(c.status),
+        status=st,
     )
 
 
@@ -193,24 +230,43 @@ def use_live() -> None:
 class PoseSignal:
     """Chainable per-signal handle for a pipeline or Raze pose estimate."""
 
+    __slots__ = (
+        "_owner",
+        "_handle",
+        "_port_b",
+        "_fn",
+        "_c",
+        "_c_ptr",
+        "_cached",
+        "_last_seq",
+        "_updated",
+    )
+
     def __init__(self, owner: Any, handle: int, port: str | None = None, is_raze: bool = False) -> None:
         self._owner = owner
         self._handle = handle
-        self._port = port
-        self._is_raze = is_raze
+        self._port_b = port.encode("utf-8") if port else None
+        native = lib()
+        if is_raze:
+            self._fn = native.pdlib_raze_pose
+        elif not self._port_b:
+            self._fn = native.pdlib_pipeline_pose
+        else:
+            self._fn = native.pdlib_pipeline_pose_on
+        self._c = PdPoseEstimate()
+        self._c_ptr = ctypes.byref(self._c)
         self._cached: PoseEstimate | None = None
         self._last_seq = 0
         self._updated = False
 
     def _read(self) -> PoseEstimate:
-        c = PdPoseEstimate()
-        if self._is_raze:
-            _check(lib().pdlib_raze_pose(self._handle, ctypes.byref(c)))
-        elif not self._port:
-            _check(lib().pdlib_pipeline_pose(self._handle, ctypes.byref(c)))
+        if self._port_b is None:
+            rc = self._fn(self._handle, self._c_ptr)
         else:
-            _check(lib().pdlib_pipeline_pose_on(self._handle, self._port.encode(), ctypes.byref(c)))
-        return _pose_from_c(c)
+            rc = self._fn(self._handle, self._port_b, self._c_ptr)
+        if rc < 0:
+            _check(rc)
+        return _pose_from_c(self._c, self._cached)
 
     def refresh(self) -> PoseSignal:
         cur = self._read()
@@ -266,25 +322,66 @@ class PoseSignal:
 class PortSignal:
     """Chainable per-signal handle for any custom Daedalus output port."""
 
+    __slots__ = (
+        "_owner",
+        "_handle",
+        "_port",
+        "_port_b",
+        "_fn",
+        "_meta",
+        "_meta_ptr",
+        "_n",
+        "_n_ptr",
+        "_buf",
+        "_cached",
+        "_last_seq",
+        "_updated",
+    )
+
     def __init__(self, owner: Any, handle: int, port: str) -> None:
         self._owner = owner
         self._handle = handle
         self._port = port
+        self._port_b = port.encode("utf-8")
+        self._fn = lib().pdlib_pipeline_output
+        self._meta = PdPortMeta()
+        self._meta_ptr = ctypes.byref(self._meta)
+        self._n = ctypes.c_size_t(0)
+        self._n_ptr = ctypes.byref(self._n)
+        self._buf = ctypes.create_string_buffer(256)
         self._cached: tuple[ValueType, SignalStatus, int, float, int, Any] | None = None
         self._last_seq = 0
         self._updated = False
 
     def _read(self) -> tuple[ValueType, SignalStatus, int, float, int, Any]:
-        meta = PdPortMeta()
-        n = ctypes.c_size_t(0)
-        p = self._port.encode()
-        _check(lib().pdlib_pipeline_output(self._handle, p, ctypes.byref(meta), None, 0, ctypes.byref(n)))
-        buf = ctypes.create_string_buffer(n.value + 1)
-        _check(lib().pdlib_pipeline_output(self._handle, p, ctypes.byref(meta), buf, len(buf), ctypes.byref(n)))
-        parsed = json.loads(buf.value.decode("utf-8")) if n.value > 0 else None
+        meta = self._meta
+        rc = self._fn(self._handle, self._port_b, self._meta_ptr, None, 0, None)
+        if rc < 0:
+            _check(rc)
+        vt_code = meta.value_type
+        st_code = meta.status
+        vt = _VALTYPE_BY_CODE[vt_code] if 0 <= vt_code < 8 else ValueType.NULL
+        st = _STATUS_BY_CODE[st_code] if 0 <= st_code < 4 else SignalStatus.NOT_AVAILABLE
+        if vt_code == 3:
+            parsed: Any = meta.float_val
+        elif vt_code == 2:
+            parsed = meta.int_val
+        elif vt_code == 1:
+            parsed = bool(meta.bool_val)
+        elif vt_code == 0:
+            parsed = None
+        else:
+            rc = self._fn(self._handle, self._port_b, self._meta_ptr, self._buf, len(self._buf), self._n_ptr)
+            if rc == -6:
+                self._buf = ctypes.create_string_buffer(self._n.value + 1)
+                rc = self._fn(self._handle, self._port_b, self._meta_ptr, self._buf, len(self._buf), self._n_ptr)
+            if rc < 0:
+                _check(rc)
+            n_val = self._n.value
+            parsed = json.loads(self._buf.raw[:n_val].decode("utf-8")) if n_val > 0 else None
         return (
-            ValueType(meta.value_type),
-            SignalStatus(meta.status),
+            vt,
+            st,
             meta.timestamp_ns,
             meta.age_s,
             meta.sequence,
@@ -452,21 +549,52 @@ VisionCamera = Raze
 class ImuSignal:
     """Chainable per-signal handle for IMU samples."""
 
+    __slots__ = ("_owner", "_handle", "_fn", "_c", "_c_ptr", "_cached", "_last_seq", "_updated")
+
     def __init__(self, owner: Any, handle: int) -> None:
         self._owner = owner
         self._handle = handle
+        self._fn = lib().pdlib_imu_sample
+        self._c = PdImuSample()
+        self._c_ptr = ctypes.byref(self._c)
         self._cached: ImuSample | None = None
         self._last_seq = 0
         self._updated = False
 
     def _read(self) -> ImuSample:
-        c = PdImuSample()
-        _check(lib().pdlib_imu_sample(self._handle, ctypes.byref(c)))
+        c = self._c
+        rc = self._fn(self._handle, self._c_ptr)
+        if rc < 0:
+            _check(rc)
+        seq = c.sequence
+        st_code = c.status
+        st = _STATUS_BY_CODE[st_code] if 0 <= st_code < 4 else SignalStatus.NOT_AVAILABLE
+        prev = self._cached
+        if prev is not None and prev.sequence == seq and seq > 0:
+            return ImuSample(
+                orientation=prev.orientation,
+                accel=prev.accel,
+                gyro=prev.gyro,
+                mag=prev.mag,
+                roll_rad=prev.roll_rad,
+                pitch_rad=prev.pitch_rad,
+                yaw_rad=prev.yaw_rad,
+                temperature_c=prev.temperature_c,
+                rate_hz=prev.rate_hz,
+                timestamp_ns=prev.timestamp_ns,
+                age_seconds=c.age_s,
+                sequence=seq,
+                status=st,
+            )
+        o = c.orientation
+        a = c.accel
+        g = c.gyro
+        m = c.mag
         return ImuSample(
-            orientation=Quaternion(c.orientation.w, c.orientation.x, c.orientation.y, c.orientation.z),
-            accel=Vec3(c.accel.x, c.accel.y, c.accel.z),
-            gyro=Vec3(c.gyro.x, c.gyro.y, c.gyro.z),
-            mag=Vec3(c.mag.x, c.mag.y, c.mag.z),
+            orientation=Quaternion(o.w, o.x, o.y, o.z),
+            accel=Vec3(a.x, a.y, a.z),
+            gyro=Vec3(g.x, g.y, g.z),
+            mag=Vec3(m.x, m.y, m.z),
             roll_rad=c.roll_rad,
             pitch_rad=c.pitch_rad,
             yaw_rad=c.yaw_rad,
@@ -474,8 +602,8 @@ class ImuSignal:
             rate_hz=c.rate_hz,
             timestamp_ns=c.timestamp_ns,
             age_seconds=c.age_s,
-            sequence=c.sequence,
-            status=SignalStatus(c.status),
+            sequence=seq,
+            status=st,
         )
 
     def refresh(self) -> ImuSignal:
@@ -545,35 +673,56 @@ class LedRing:
 class ScalarSignal:
     """Chainable per-signal handle for a dynamic Lemnos sensor scalar field."""
 
+    __slots__ = (
+        "_owner",
+        "_handle",
+        "_field",
+        "_field_b",
+        "_fn",
+        "_c",
+        "_c_ptr",
+        "_refreshed",
+        "_last_seq",
+        "_updated",
+    )
+
     def __init__(self, owner: Any, handle: int, field: str) -> None:
         self._owner = owner
         self._handle = handle
         self._field = field
-        self._cached: PdScalarSample | None = None
+        self._field_b = field.encode("utf-8")
+        self._fn = lib().pdlib_sensor_scalar
+        self._c = PdScalarSample()
+        self._c_ptr = ctypes.byref(self._c)
+        self._refreshed = False
         self._last_seq = 0
         self._updated = False
 
     def _read(self) -> PdScalarSample:
-        out = PdScalarSample()
-        _check(lib().pdlib_sensor_scalar(self._handle, self._field.encode(), ctypes.byref(out)))
-        return out
+        rc = self._fn(self._handle, self._field_b, self._c_ptr)
+        if rc < 0:
+            _check(rc)
+        return self._c
 
     def refresh(self) -> ScalarSignal:
         cur = self._read()
-        self._updated = cur.sequence > self._last_seq
-        self._last_seq = cur.sequence
-        self._cached = cur
+        seq = cur.sequence
+        self._updated = seq > self._last_seq
+        self._last_seq = seq
+        self._refreshed = True
         return self
 
     def _active(self) -> PdScalarSample:
-        return self._cached if self._cached is not None else self._read()
+        return self._c if self._refreshed else self._read()
 
     def get(self) -> float:
         return self._active().value
 
     def require(self, max_age_s: float | None = None) -> float:
         cur = self._active()
-        _require_fresh(SignalStatus(cur.status), cur.age_s, cur.sequence, max_age_s, self._field)
+        st_code = cur.status
+        st = _STATUS_BY_CODE[st_code] if 0 <= st_code < 4 else SignalStatus.NOT_AVAILABLE
+        _require_fresh(st, cur.age_s, cur.sequence, max_age_s, self._field)
         return cur.value
 
     def age_seconds(self) -> float:
@@ -583,7 +732,7 @@ class ScalarSignal:
         return self._active().sequence > 0
 
     def has_updated(self) -> bool:
-        return self._updated if self._cached is not None else (self._read().sequence > self._last_seq)
+        return self._updated if self._refreshed else (self._read().sequence > self._last_seq)
 
     def sequence(self) -> int:
         return self._active().sequence

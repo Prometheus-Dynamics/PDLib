@@ -2,21 +2,22 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for a pipeline's pose output. */
 public final class PoseSignal {
     private final long handle;
-    private final String port;
+    private final ByteBuffer portUtf8;
     private final boolean isRaze;
-    private final double[] doubles = new double[18];
-    private final long[] longs = new long[4];
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((18 + 4) * 8).order(ByteOrder.nativeOrder());
     private PoseEstimate cached;
     private long lastSequence = 0;
     private boolean updated = false;
 
     PoseSignal(long handle, String port, boolean isRaze) {
         this.handle = handle;
-        this.port = port;
+        this.portUtf8 = (port != null && !port.isEmpty()) ? PdlibNative.encodeUtf8Direct(port) : null;
         this.isRaze = isRaze;
     }
 
@@ -30,13 +31,13 @@ public final class PoseSignal {
 
     private PoseEstimate readNow() {
         if (isRaze) {
-            PdlibNative.razePose(handle, doubles, longs);
-        } else if (port == null || port.isEmpty()) {
-            PdlibNative.pipelinePose(handle, doubles, longs);
+            PdlibNative.razePoseDirect(handle, directBuf);
+        } else if (portUtf8 == null) {
+            PdlibNative.pipelinePoseDirect(handle, directBuf);
         } else {
-            PdlibNative.pipelinePoseOn(handle, port, doubles, longs);
+            PdlibNative.pipelinePoseOnDirect(handle, portUtf8, directBuf);
         }
-        return PoseEstimate.fromBuffers(doubles, longs);
+        return PoseEstimate.fromDirect(directBuf, cached);
     }
 
     private PoseEstimate active() {

@@ -59,4 +59,39 @@ public final class PoseEstimate {
             SignalStatus.fromCode((int) l[2])
         );
     }
+
+    static PoseEstimate fromDirect(java.nio.ByteBuffer b, PoseEstimate prev) {
+        long seq = b.getLong(168);
+        double age = b.getDouble(136);
+        SignalStatus st = SignalStatus.fromCode((int) b.getLong(160));
+        if (prev != null && prev.sequence == seq && seq > 0) {
+            return new PoseEstimate(
+                prev.pose,
+                prev.timestampNs,
+                age,
+                seq,
+                prev.latencyS,
+                prev.tagCount,
+                prev.avgTagDistM,
+                prev.avgTagArea,
+                prev.ambiguity,
+                st
+            );
+        }
+        return new PoseEstimate(
+            new Pose3d(
+                b.getDouble(0), b.getDouble(8), b.getDouble(16),
+                b.getDouble(24), b.getDouble(32), b.getDouble(40), b.getDouble(48)
+            ),
+            b.getLong(144),
+            age,
+            seq,
+            b.getDouble(56),
+            (int) b.getLong(152),
+            b.getDouble(64),
+            b.getDouble(72),
+            b.getDouble(80),
+            st
+        );
+    }
 }

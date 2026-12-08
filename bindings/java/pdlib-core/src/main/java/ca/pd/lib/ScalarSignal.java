@@ -2,13 +2,15 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for a dynamic Lemnos sensor scalar field. */
 public final class ScalarSignal {
     private final long handle;
     private final String field;
-    private final double[] vals = new double[2];
-    private final long[] longs = new long[3];
+    private final ByteBuffer fieldUtf8;
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((2 + 3) * 8).order(ByteOrder.nativeOrder());
     private double value = 0.0;
     private double ageSeconds = Double.POSITIVE_INFINITY;
     private long timestampNs = 0;
@@ -21,6 +23,7 @@ public final class ScalarSignal {
     ScalarSignal(long handle, String field) {
         this.handle = handle;
         this.field = field;
+        this.fieldUtf8 = PdlibNative.encodeUtf8Direct(field);
     }
 
     public ScalarSignal refresh() {
@@ -32,12 +35,12 @@ public final class ScalarSignal {
     }
 
     private void readNow() {
-        PdlibNative.sensorScalar(handle, field, vals, longs);
-        this.value = vals[0];
-        this.ageSeconds = vals[1];
-        this.timestampNs = longs[0];
-        this.status = SignalStatus.fromCode((int) longs[1]);
-        this.sequence = longs[2];
+        PdlibNative.sensorScalarDirect(handle, fieldUtf8, directBuf);
+        this.value = directBuf.getDouble(0);
+        this.ageSeconds = directBuf.getDouble(8);
+        this.timestampNs = directBuf.getLong(16);
+        this.status = SignalStatus.fromCode((int) directBuf.getLong(24));
+        this.sequence = directBuf.getLong(32);
     }
 
     private void ensureLoaded() { if (!refreshed) readNow(); }

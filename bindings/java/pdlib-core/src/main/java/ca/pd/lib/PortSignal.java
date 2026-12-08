@@ -2,21 +2,31 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 import java.util.OptionalDouble;
 
 /** Chainable per-signal handle for any custom Daedalus output port. */
 public final class PortSignal {
+    private static final int VAL_NULL = 0;
+    private static final int VAL_BOOL = 1;
+    private static final int VAL_INT = 2;
+    private static final int VAL_FLOAT = 3;
+
     private final long pipelineHandle;
     private final String port;
-    private final double[] doubles = new double[1];
-    private final long[] longs = new long[4];
+    private final ByteBuffer portUtf8;
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect(64).order(ByteOrder.nativeOrder());
 
     private int valueType = 0;
     private SignalStatus status = SignalStatus.NOT_AVAILABLE;
     private long timestampNs = 0;
     private double ageSeconds = Double.POSITIVE_INFINITY;
     private long sequence = 0;
-    private String json = "null";
+    private double floatVal = 0.0;
+    private long intVal = 0;
+    private boolean boolVal = false;
+    private String json = null;
 
     private long lastSequence = 0;
     private boolean updated = false;
@@ -25,6 +35,7 @@ public final class PortSignal {
     PortSignal(long pipelineHandle, String port) {
         this.pipelineHandle = pipelineHandle;
         this.port = port;
+        this.portUtf8 = PdlibNative.encodeUtf8Direct(port);
     }
 
     public PortSignal refresh() {
@@ -36,13 +47,16 @@ public final class PortSignal {
     }
 
     private void readIntoFields() {
-        String raw = PdlibNative.pipelineOutputJson(pipelineHandle, port, doubles, longs);
-        this.valueType = (int) longs[0];
-        this.status = SignalStatus.fromCode((int) longs[1]);
-        this.timestampNs = longs[2];
-        this.sequence = longs[3];
-        this.ageSeconds = doubles[0];
-        this.json = raw == null ? "null" : raw;
+        String raw = PdlibNative.pipelineOutputDirect(pipelineHandle, portUtf8, directBuf);
+        this.ageSeconds = directBuf.getDouble(0);
+        this.floatVal = directBuf.getDouble(8);
+        this.valueType = (int) directBuf.getLong(16);
+        this.status = SignalStatus.fromCode((int) directBuf.getLong(24));
+        this.timestampNs = directBuf.getLong(32);
+        this.sequence = directBuf.getLong(40);
+        this.intVal = directBuf.getLong(48);
+        this.boolVal = directBuf.getLong(56) != 0;
+        this.json = raw;
     }
 
     private void ensureLoaded() {
@@ -67,6 +81,13 @@ public final class PortSignal {
     public OptionalDouble asDouble() {
         ensureLoaded();
         if (sequence == 0) return OptionalDouble.empty();
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {
+            return OptionalDouble.of(floatVal);
+        }
+        if (valueType == VAL_NULL || valueType == VAL_BOOL) {
+            return OptionalDouble.empty();
+        }
+        if (json == null) return OptionalDouble.empty();
         try {
             return OptionalDouble.of(Double.parseDouble(json.trim()));
         } catch (NumberFormatException e) {
@@ -75,6 +96,11 @@ public final class PortSignal {
     }
 
     public double asDouble(double fallback) {
+        ensureLoaded();
+        if (sequence == 0) return fallback;
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {
+            return floatVal;
+        }
         return asDouble().orElse(fallback);
     }
 
@@ -82,33 +108,60 @@ public final class PortSignal {
 
     public double asDoubleOrThrow(double maxAgeSeconds) {
         requireFresh(maxAgeSeconds);
-        try {
-            return Double.parseDouble(json.trim());
-        } catch (NumberFormatException e) {
-            throw new SignalException(status, "port '" + port + "' type mismatch: expected double, got " + json);
+        if (valueType == VAL_FLOAT || valueType == VAL_INT) {
+            return floatVal;
         }
+        if (json != null) {
+            try {
+                return Double.parseDouble(json.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected double, got " + asJson());
     }
 
     public long asLongOrThrow() {
         requireFresh(-1.0);
-        try {
-            return Long.parseLong(json.trim());
-        } catch (NumberFormatException e) {
-            throw new SignalException(status, "port '" + port + "' type mismatch: expected long, got " + json);
+        if (valueType == VAL_INT) {
+            return intVal;
         }
+        if (json != null) {
+            try {
+                return Long.parseLong(json.trim());
+            } catch (NumberFormatException ignored) {
+            }
+        }
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected long, got " + asJson());
     }
 
     public boolean asBooleanOrThrow() {
         requireFresh(-1.0);
-        String t = json.trim();
-        if ("true".equalsIgnoreCase(t)) return true;
-        if ("false".equalsIgnoreCase(t)) return false;
-        throw new SignalException(status, "port '" + port + "' type mismatch: expected boolean, got " + json);
+        if (valueType == VAL_BOOL) {
+            return boolVal;
+        }
+        if (json != null) {
+            String t = json.trim();
+            if ("true".equalsIgnoreCase(t)) return true;
+            if ("false".equalsIgnoreCase(t)) return false;
+        }
+        throw new SignalException(status, "port '" + port + "' type mismatch: expected boolean, got " + asJson());
     }
 
     public String asJson() {
         ensureLoaded();
-        return json;
+        if (json != null) {
+            return json;
+        }
+        switch (valueType) {
+            case VAL_BOOL:
+                return boolVal ? "true" : "false";
+            case VAL_INT:
+                return Long.toString(intVal);
+            case VAL_FLOAT:
+                return Double.toString(floatVal);
+            default:
+                return "null";
+        }
     }
 
     public double ageSeconds() { ensureLoaded(); return ageSeconds; }

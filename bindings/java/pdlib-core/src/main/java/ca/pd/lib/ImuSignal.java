@@ -2,12 +2,13 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
 
 /** Chainable per-signal handle for an IMU stream. */
 public final class ImuSignal {
     private final long handle;
-    private final double[] doubles = new double[19];
-    private final long[] longs = new long[3];
+    private final ByteBuffer directBuf = ByteBuffer.allocateDirect((19 + 3) * 8).order(ByteOrder.nativeOrder());
     private ImuSample cached;
     private long lastSequence = 0;
     private boolean updated = false;
@@ -25,8 +26,8 @@ public final class ImuSignal {
     }
 
     private ImuSample readNow() {
-        PdlibNative.imuSample(handle, doubles, longs);
-        return new ImuSample(doubles, longs);
+        PdlibNative.imuSampleDirect(handle, directBuf);
+        return ImuSample.fromDirect(directBuf);
     }
 
     private ImuSample active() { return cached != null ? cached : readNow(); }

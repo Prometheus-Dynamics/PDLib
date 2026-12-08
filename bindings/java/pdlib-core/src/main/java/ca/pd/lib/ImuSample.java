@@ -26,6 +26,38 @@ public final class ImuSample {
         this.sequence = l[2];
     }
 
+    static ImuSample fromDirect(java.nio.ByteBuffer b) {
+        return new ImuSample(
+            b.getDouble(0), b.getDouble(8), b.getDouble(16), b.getDouble(24),
+            b.getDouble(32), b.getDouble(40), b.getDouble(48),
+            b.getDouble(56), b.getDouble(64), b.getDouble(72),
+            b.getDouble(80), b.getDouble(88), b.getDouble(96),
+            b.getDouble(104), b.getDouble(112), b.getDouble(120),
+            b.getDouble(128), b.getDouble(136), b.getDouble(144),
+            b.getLong(152),
+            SignalStatus.fromCode((int) b.getLong(160)),
+            b.getLong(168)
+        );
+    }
+
+    private ImuSample(
+        double qw, double qx, double qy, double qz,
+        double rollRad, double pitchRad, double yawRad,
+        double accelX, double accelY, double accelZ,
+        double gyroX, double gyroY, double gyroZ,
+        double magX, double magY, double magZ,
+        double temperatureC, double rateHz, double ageSeconds,
+        long timestampNs, SignalStatus status, long sequence
+    ) {
+        this.qw = qw; this.qx = qx; this.qy = qy; this.qz = qz;
+        this.rollRad = rollRad; this.pitchRad = pitchRad; this.yawRad = yawRad;
+        this.accelX = accelX; this.accelY = accelY; this.accelZ = accelZ;
+        this.gyroX = gyroX; this.gyroY = gyroY; this.gyroZ = gyroZ;
+        this.magX = magX; this.magY = magY; this.magZ = magZ;
+        this.temperatureC = temperatureC; this.rateHz = rateHz; this.ageSeconds = ageSeconds;
+        this.timestampNs = timestampNs; this.status = status; this.sequence = sequence;
+    }
+
     public boolean isFresh() {
         return status == SignalStatus.OK;
     }

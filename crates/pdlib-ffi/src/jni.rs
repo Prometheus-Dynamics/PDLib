@@ -8,26 +8,38 @@
 #![allow(clippy::missing_safety_doc, clippy::too_many_arguments)]
 
 use crate::types::{
-    PDLIB_ABI_MAJOR, PDLIB_ABI_MINOR, PDLIB_E_ARGUMENT, PDLIB_E_INTERNAL, PDLIB_OK, PdLedPattern,
-    status_to_c, value_type_to_c,
+    PDLIB_ABI_MAJOR, PDLIB_ABI_MINOR, PDLIB_E_ARGUMENT, PDLIB_E_INTERNAL, PDLIB_OK, PDLIB_VAL_NULL,
+    PdLedPattern, status_to_c, value_type_to_c,
 };
 use crate::{PdImu, PdLedRing, PdPipeline, PdRaze, PdSensor, remember};
 use jni_sys::{
-    JNIEnv, jboolean, jclass, jdouble, jdoubleArray, jint, jlong, jlongArray, jsize, jstring,
+    JNIEnv, jboolean, jclass, jdouble, jdoubleArray, jint, jlong, jlongArray, jobject, jsize,
+    jstring,
 };
 use pdlib::{
-    Config, Imu, ImuSample, LedRing, Pipeline, Pose3d, PoseEstimate, Quaternion, Raze, Sensor,
-    SignalStatus, Transform3d, Value, Vec3,
+    Config, Imu, ImuSample, LedRing, Pipeline, Pose3d, PoseEstimate, Quaternion, Raze, Sample,
+    Sensor, SignalStatus, Transform3d, Value, Vec3,
 };
-use std::ffi::{CStr, CString};
+use std::cell::RefCell;
+use std::ffi::CStr;
 use std::mem::DropGuard;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 
+thread_local! {
+    static JNI_STR_BUF: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
+}
+
+/// Borrow a JVM `jstring` as `&str` without Rust heap allocation in the UTF-8 fast path.
+///
 /// # Safety
 /// `env` must be a valid `JNIEnv*`; `s` must be null or a valid `jstring`.
-unsafe fn jstring_to_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
+unsafe fn with_jstring_str<R>(
+    env: *mut JNIEnv,
+    s: jstring,
+    f: impl FnOnce(&str) -> R,
+) -> Option<R> {
     if env.is_null() || s.is_null() {
         return None;
     }
@@ -39,16 +51,27 @@ unsafe fn jstring_to_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
     if chars.is_null() {
         return None;
     }
-    // Guarantee `ReleaseStringUTFChars` runs even if allocating/converting `String` unwinds.
+    // Guarantee `ReleaseStringUTFChars` runs even if `f` unwinds.
     let chars = DropGuard::new(chars, |ptr| {
         // SAFETY: Matches `GetStringUTFChars` on the same valid `JNIEnv` and `jstring`.
         unsafe { (vtable.ReleaseStringUTFChars)(env, s, ptr) };
     });
     // SAFETY: JVM guarantees NUL-terminated modified UTF-8 until `chars` drops.
-    let out = unsafe { CStr::from_ptr(*chars) }
-        .to_string_lossy()
-        .into_owned();
-    Some(out)
+    let cstr = unsafe { CStr::from_ptr(*chars) };
+    match cstr.to_str() {
+        Ok(valid) => Some(f(valid)),
+        Err(_) => {
+            let owned = cstr.to_string_lossy();
+            Some(f(&owned))
+        }
+    }
+}
+
+/// # Safety
+/// `env` must be a valid `JNIEnv*`; `s` must be null or a valid `jstring`.
+unsafe fn jstring_to_string(env: *mut JNIEnv, s: jstring) -> Option<String> {
+    // SAFETY: Forwarding caller contract.
+    unsafe { with_jstring_str(env, s, str::to_owned) }
 }
 
 /// # Safety
@@ -57,11 +80,226 @@ unsafe fn string_to_jstring(env: *mut JNIEnv, text: &str) -> jstring {
     if env.is_null() {
         return std::ptr::null_mut();
     }
-    let clean = CString::new(text.replace('\0', " ")).unwrap_or_default();
-    // SAFETY: Valid JNIEnv.
-    let vtable = unsafe { (**env).v1_1 };
-    // SAFETY: Valid NUL-terminated C string.
-    unsafe { (vtable.NewStringUTF)(env, clean.as_ptr()) }
+    JNI_STR_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        buf.reserve(text.len() + 1);
+        for &b in text.as_bytes() {
+            buf.push(if b == 0 { b' ' } else { b });
+        }
+        buf.push(0);
+        // SAFETY: Valid JNIEnv.
+        let vtable = unsafe { (**env).v1_1 };
+        // SAFETY: `buf` is NUL-terminated and contains no interior NULs.
+        unsafe { (vtable.NewStringUTF)(env, buf.as_ptr().cast()) }
+    })
+}
+
+/// # Safety
+/// `env` must be valid; `buf` must be a direct `java.nio.ByteBuffer` with capacity >= `min_bytes`.
+#[inline]
+unsafe fn direct_buf_ptr_mut(env: *mut JNIEnv, buf: jobject, min_bytes: usize) -> Option<*mut u8> {
+    if env.is_null() || buf.is_null() {
+        return None;
+    }
+    // SAFETY: Valid JNIEnv (JNI >= 1.4).
+    let vtable = unsafe { (**env).v1_4 };
+    // SAFETY: Valid direct ByteBuffer reference.
+    let cap = unsafe { (vtable.GetDirectBufferCapacity)(env, buf) };
+    if cap < min_bytes as jlong {
+        return None;
+    }
+    // SAFETY: Valid direct ByteBuffer reference.
+    let ptr = unsafe { (vtable.GetDirectBufferAddress)(env, buf) };
+    if ptr.is_null() {
+        return None;
+    }
+    Some(ptr.cast::<u8>())
+}
+
+/// Borrow a UTF-8 string stored in a direct `java.nio.ByteBuffer` (zero transcoding, zero alloc).
+///
+/// # Safety
+/// `env` must be valid; `buf` must be a direct `java.nio.ByteBuffer` containing UTF-8 bytes.
+#[inline]
+unsafe fn direct_buf_str<'a>(env: *mut JNIEnv, buf: jobject) -> Option<&'a str> {
+    if env.is_null() || buf.is_null() {
+        return None;
+    }
+    // SAFETY: Valid JNIEnv (JNI >= 1.4).
+    let vtable = unsafe { (**env).v1_4 };
+    // SAFETY: Valid direct ByteBuffer reference.
+    let cap = unsafe { (vtable.GetDirectBufferCapacity)(env, buf) };
+    if cap < 0 {
+        return None;
+    }
+    // SAFETY: Valid direct ByteBuffer reference.
+    let ptr = unsafe { (vtable.GetDirectBufferAddress)(env, buf) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: JVM direct buffer memory is valid for `cap` bytes for the duration of the JNI call.
+    let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), cap as usize) };
+    std::str::from_utf8(slice).ok()
+}
+
+/// # Safety
+/// `dst` must be writable for `doubles.len() * 8 + longs.len() * 8` bytes.
+#[inline]
+unsafe fn write_direct_doubles_longs(dst: *mut u8, doubles: &[f64], longs: &[i64]) {
+    let mut off = 0_usize;
+    for &d in doubles {
+        // SAFETY: Caller verified direct buffer capacity covers all written elements.
+        unsafe { std::ptr::write_unaligned(dst.add(off).cast::<f64>(), d) };
+        off += 8;
+    }
+    for &l in longs {
+        // SAFETY: Caller verified direct buffer capacity covers all written elements.
+        unsafe { std::ptr::write_unaligned(dst.add(off).cast::<i64>(), l) };
+        off += 8;
+    }
+}
+
+#[inline]
+fn pose_snapshot_buffers(
+    sample: Option<&Sample<PoseEstimate>>,
+    age_s: f64,
+    status: SignalStatus,
+) -> ([f64; 18], [i64; 4]) {
+    if let Some(s) = sample {
+        let est = &s.value;
+        (
+            [
+                est.pose.translation.x,
+                est.pose.translation.y,
+                est.pose.translation.z,
+                est.pose.rotation.w,
+                est.pose.rotation.x,
+                est.pose.rotation.y,
+                est.pose.rotation.z,
+                est.latency_s,
+                est.avg_tag_dist_m,
+                est.avg_tag_area,
+                est.ambiguity,
+                est.std_devs[0],
+                est.std_devs[1],
+                est.std_devs[2],
+                est.std_devs[3],
+                est.std_devs[4],
+                est.std_devs[5],
+                age_s,
+            ],
+            [
+                est.timestamp_ns as i64,
+                i64::from(est.tag_count),
+                i64::from(status_to_c(status)),
+                s.generation as i64,
+            ],
+        )
+    } else {
+        (
+            [
+                0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, age_s,
+            ],
+            [0, 0, i64::from(status_to_c(status)), 0],
+        )
+    }
+}
+
+#[inline]
+fn imu_snapshot_buffers(
+    sample: Option<&Sample<ImuSample>>,
+    age_s: f64,
+    status: SignalStatus,
+) -> ([f64; 19], [i64; 3]) {
+    if let Some(s) = sample {
+        let v = &s.value;
+        (
+            [
+                v.orientation.w,
+                v.orientation.x,
+                v.orientation.y,
+                v.orientation.z,
+                v.roll_rad,
+                v.pitch_rad,
+                v.yaw_rad,
+                v.accel_mps2.x,
+                v.accel_mps2.y,
+                v.accel_mps2.z,
+                v.gyro_radps.x,
+                v.gyro_radps.y,
+                v.gyro_radps.z,
+                v.mag_ut.x,
+                v.mag_ut.y,
+                v.mag_ut.z,
+                v.temperature_c,
+                v.rate_hz,
+                age_s,
+            ],
+            [
+                s.timestamp_ns as i64,
+                i64::from(status_to_c(status)),
+                s.generation as i64,
+            ],
+        )
+    } else {
+        (
+            [
+                1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, age_s,
+            ],
+            [0, i64::from(status_to_c(status)), 0],
+        )
+    }
+}
+
+/// Serialize a non-primitive [`Value`] to a JVM `jstring` using a reusable thread-local buffer.
+///
+/// # Safety
+/// `env` must be a valid `JNIEnv*`.
+unsafe fn value_to_jstring(env: *mut JNIEnv, val: &Value) -> jstring {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    JNI_STR_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        buf.clear();
+        match val {
+            Value::Null => buf.extend_from_slice(b"null"),
+            Value::Bool(true) => buf.extend_from_slice(b"true"),
+            Value::Bool(false) => buf.extend_from_slice(b"false"),
+            Value::Int(i) => {
+                let mut nb = std::fmt::NumBuffer::new();
+                buf.extend_from_slice(i.format_into(&mut nb).as_bytes());
+            }
+            Value::Float(f) => {
+                let _ = serde_json::to_writer(&mut *buf, f);
+            }
+            Value::String(s) => {
+                let _ = serde_json::to_writer(&mut *buf, s);
+            }
+            Value::FloatArray(arr) => {
+                let _ = serde_json::to_writer(&mut *buf, arr);
+            }
+            Value::Bytes(bytes) => {
+                let _ = serde_json::to_writer(&mut *buf, bytes);
+            }
+            Value::Json(j) => {
+                let _ = serde_json::to_writer(&mut *buf, j);
+            }
+        };
+        for b in &mut *buf {
+            if *b == 0 {
+                *b = b' ';
+            }
+        }
+        buf.push(0);
+        // SAFETY: Valid JNIEnv.
+        let vtable = unsafe { (**env).v1_1 };
+        // SAFETY: `buf` is NUL-terminated with no interior NULs.
+        unsafe { (vtable.NewStringUTF)(env, buf.as_ptr().cast()) }
+    })
 }
 
 /// # Safety
@@ -107,51 +345,6 @@ fn jni_guard_i32(f: impl FnOnce() -> jint) -> jint {
             remember("JNI entrypoint panicked");
             PDLIB_E_INTERNAL
         }
-    }
-}
-
-fn fill_pose_arrays(
-    env: *mut JNIEnv,
-    est: &PoseEstimate,
-    age_s: f64,
-    sequence: u64,
-    status: SignalStatus,
-    out_doubles: jdoubleArray,
-    out_longs: jlongArray,
-) -> jint {
-    let doubles = [
-        est.pose.translation.x,
-        est.pose.translation.y,
-        est.pose.translation.z,
-        est.pose.rotation.w,
-        est.pose.rotation.x,
-        est.pose.rotation.y,
-        est.pose.rotation.z,
-        est.latency_s,
-        est.avg_tag_dist_m,
-        est.avg_tag_area,
-        est.ambiguity,
-        est.std_devs[0],
-        est.std_devs[1],
-        est.std_devs[2],
-        est.std_devs[3],
-        est.std_devs[4],
-        est.std_devs[5],
-        age_s,
-    ];
-    let longs = [
-        est.timestamp_ns as i64,
-        i64::from(est.tag_count),
-        i64::from(status_to_c(status)),
-        sequence as i64,
-    ];
-    // SAFETY: Output arrays are validated inside helpers.
-    if unsafe {
-        write_jdouble_array(env, out_doubles, &doubles) && write_jlong_array(env, out_longs, &longs)
-    } {
-        PDLIB_OK
-    } else {
-        PDLIB_E_ARGUMENT
     }
 }
 
@@ -283,16 +476,43 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_razePose(
             return PDLIB_E_ARGUMENT;
         }
         // SAFETY: Valid `PdRaze` handle.
-        let sig = unsafe { &*(handle as *const PdRaze) }.0.robot_pose();
-        fill_pose_arrays(
-            env,
-            &sig.get(),
-            sig.age_seconds(),
-            sig.sequence(),
-            sig.status(),
-            out_doubles,
-            out_longs,
-        )
+        let (doubles, longs) = unsafe { &*(handle as *const PdRaze) }
+            .0
+            .with_pose_latest(pose_snapshot_buffers);
+        // SAFETY: Output arrays are validated inside helpers.
+        if unsafe {
+            write_jdouble_array(env, out_doubles, &doubles)
+                && write_jlong_array(env, out_longs, &longs)
+        } {
+            PDLIB_OK
+        } else {
+            PDLIB_E_ARGUMENT
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_razePoseDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    out_buf: jobject,
+) -> jint {
+    jni_guard_i32(|| {
+        if handle == 0 {
+            return PDLIB_E_ARGUMENT;
+        }
+        // SAFETY: Valid JNIEnv and direct ByteBuffer checked for 176 bytes.
+        let Some(dst) = (unsafe { direct_buf_ptr_mut(env, out_buf, (18 + 4) * 8) }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        // SAFETY: Valid `PdRaze` handle.
+        let (doubles, longs) = unsafe { &*(handle as *const PdRaze) }
+            .0
+            .with_pose_latest(pose_snapshot_buffers);
+        // SAFETY: Capacity >= 176 bytes verified above.
+        unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
+        PDLIB_OK
     })
 }
 
@@ -432,16 +652,43 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelinePose(
             return PDLIB_E_ARGUMENT;
         }
         // SAFETY: Valid `PdPipeline` handle.
-        let sig = unsafe { &*(handle as *const PdPipeline) }.0.pose();
-        fill_pose_arrays(
-            env,
-            &sig.get(),
-            sig.age_seconds(),
-            sig.sequence(),
-            sig.status(),
-            out_doubles,
-            out_longs,
-        )
+        let (doubles, longs) = unsafe { &*(handle as *const PdPipeline) }
+            .0
+            .with_pose_latest(pose_snapshot_buffers);
+        // SAFETY: Output arrays validated inside helpers.
+        if unsafe {
+            write_jdouble_array(env, out_doubles, &doubles)
+                && write_jlong_array(env, out_longs, &longs)
+        } {
+            PDLIB_OK
+        } else {
+            PDLIB_E_ARGUMENT
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelinePoseDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    out_buf: jobject,
+) -> jint {
+    jni_guard_i32(|| {
+        if handle == 0 {
+            return PDLIB_E_ARGUMENT;
+        }
+        // SAFETY: Valid JNIEnv and direct ByteBuffer checked for 176 bytes.
+        let Some(dst) = (unsafe { direct_buf_ptr_mut(env, out_buf, (18 + 4) * 8) }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        // SAFETY: Valid `PdPipeline` handle.
+        let (doubles, longs) = unsafe { &*(handle as *const PdPipeline) }
+            .0
+            .with_pose_latest(pose_snapshot_buffers);
+        // SAFETY: Capacity >= 176 bytes verified above.
+        unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
+        PDLIB_OK
     })
 }
 
@@ -458,21 +705,53 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelinePoseOn
         if handle == 0 {
             return PDLIB_E_ARGUMENT;
         }
-        // SAFETY: Valid JVM string.
-        let Some(p) = (unsafe { jstring_to_string(env, port) }) else {
+        // SAFETY: Valid JVM string & `PdPipeline` handle.
+        let Some((doubles, longs)) = (unsafe {
+            with_jstring_str(env, port, |p| {
+                (&*(handle as *const PdPipeline))
+                    .0
+                    .with_pose_on_latest(p, pose_snapshot_buffers)
+            })
+        }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        // SAFETY: Output arrays validated inside helpers.
+        if unsafe {
+            write_jdouble_array(env, out_doubles, &doubles)
+                && write_jlong_array(env, out_longs, &longs)
+        } {
+            PDLIB_OK
+        } else {
+            PDLIB_E_ARGUMENT
+        }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelinePoseOnDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    port_utf8: jobject,
+    out_buf: jobject,
+) -> jint {
+    jni_guard_i32(|| {
+        if handle == 0 {
+            return PDLIB_E_ARGUMENT;
+        }
+        // SAFETY: Valid direct ByteBuffers verified for UTF-8 and 176 bytes.
+        let (Some(p), Some(dst)) = (unsafe { direct_buf_str(env, port_utf8) }, unsafe {
+            direct_buf_ptr_mut(env, out_buf, (18 + 4) * 8)
+        }) else {
             return PDLIB_E_ARGUMENT;
         };
         // SAFETY: Valid `PdPipeline` handle.
-        let sig = unsafe { &*(handle as *const PdPipeline) }.0.pose_on(&p);
-        fill_pose_arrays(
-            env,
-            &sig.get(),
-            sig.age_seconds(),
-            sig.sequence(),
-            sig.status(),
-            out_doubles,
-            out_longs,
-        )
+        let (doubles, longs) = unsafe { &*(handle as *const PdPipeline) }
+            .0
+            .with_pose_on_latest(p, pose_snapshot_buffers);
+        // SAFETY: Capacity >= 176 bytes verified above.
+        unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
+        PDLIB_OK
     })
 }
 
@@ -489,26 +768,104 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineOutput
         if handle == 0 {
             return std::ptr::null_mut();
         }
-        // SAFETY: Valid JVM string.
-        let Some(p) = (unsafe { jstring_to_string(env, port) }) else {
+        // SAFETY: Valid JVM string & `PdPipeline` handle.
+        unsafe {
+            with_jstring_str(env, port, |p| {
+                (&*(handle as *const PdPipeline)).0.with_output_latest(
+                    p,
+                    |sample, age_s, status| {
+                        let doubles = [age_s];
+                        let (vt, ts, seq, val_ref) = match sample {
+                            Some(s) => (
+                                value_type_to_c(s.value.value_type()),
+                                s.timestamp_ns,
+                                s.generation,
+                                &s.value,
+                            ),
+                            None => (PDLIB_VAL_NULL, 0, 0, &Value::Null),
+                        };
+                        let longs = [
+                            i64::from(vt),
+                            i64::from(status_to_c(status)),
+                            ts as i64,
+                            seq as i64,
+                        ];
+                        let _ = write_jdouble_array(env, out_doubles, &doubles);
+                        let _ = write_jlong_array(env, out_longs, &longs);
+                        value_to_jstring(env, val_ref)
+                    },
+                )
+            })
+        }
+        .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+/// Zero-alloc direct-buffer port reader: writes `[age_s, float_val]` (doubles) and
+/// `[value_type, status, timestamp_ns, sequence, int_val, bool_val]` (longs) into
+/// a 64-byte direct ByteBuffer, returning `null` for primitive scalar types (`Null`,
+/// `Bool`, `Int`, `Float`) and a JSON `jstring` ONLY for `String`/`FloatArray`/`Bytes`/`Json`.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineOutputDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    port_utf8: jobject,
+    out_buf: jobject,
+) -> jstring {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Valid direct ByteBuffers verified for UTF-8 and 64 bytes.
+        let (Some(p), Some(dst)) = (unsafe { direct_buf_str(env, port_utf8) }, unsafe {
+            direct_buf_ptr_mut(env, out_buf, (2 + 6) * 8)
+        }) else {
             return std::ptr::null_mut();
         };
         // SAFETY: Valid `PdPipeline` handle.
-        let sig = unsafe { &*(handle as *const PdPipeline) }.0.output(&p);
-        let val = sig.get();
-        let doubles = [sig.age_seconds()];
-        let longs = [
-            i64::from(value_type_to_c(val.value_type())),
-            i64::from(status_to_c(sig.status())),
-            sig.timestamp_ns() as i64,
-            sig.sequence() as i64,
-        ];
-        // SAFETY: Valid JVM arrays.
-        let _ = unsafe { write_jdouble_array(env, out_doubles, &doubles) };
-        let _ = unsafe { write_jlong_array(env, out_longs, &longs) };
-        let json = val.as_json().to_string();
-        // SAFETY: Valid JNIEnv.
-        unsafe { string_to_jstring(env, &json) }
+        unsafe { &*(handle as *const PdPipeline) }
+            .0
+            .with_output_latest(p, |sample, age_s, status| {
+                let (vt, ts, seq, fval, ival, bval, need_jstr, val_ref) = match sample {
+                    Some(s) => {
+                        let v = &s.value;
+                        let need = !matches!(
+                            v,
+                            Value::Null | Value::Bool(_) | Value::Int(_) | Value::Float(_)
+                        );
+                        (
+                            value_type_to_c(v.value_type()),
+                            s.timestamp_ns,
+                            s.generation,
+                            v.as_f64().unwrap_or(0.0),
+                            v.as_i64().unwrap_or(0),
+                            i64::from(v.as_bool().unwrap_or(false)),
+                            need,
+                            v,
+                        )
+                    }
+                    None => (PDLIB_VAL_NULL, 0, 0, 0.0, 0, 0, false, &Value::Null),
+                };
+                let doubles = [age_s, fval];
+                let longs = [
+                    i64::from(vt),
+                    i64::from(status_to_c(status)),
+                    ts as i64,
+                    seq as i64,
+                    ival,
+                    bval,
+                ];
+                // SAFETY: Capacity >= 64 bytes verified above.
+                unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
+                if need_jstr {
+                    // SAFETY: Valid JNIEnv.
+                    unsafe { value_to_jstring(env, val_ref) }
+                } else {
+                    std::ptr::null_mut()
+                }
+            })
     }))
     .unwrap_or(std::ptr::null_mut())
 }
@@ -625,34 +982,9 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_imuSample(
             return PDLIB_E_ARGUMENT;
         }
         // SAFETY: Valid `PdImu` handle.
-        let sig = unsafe { &*(handle as *const PdImu) }.0.sample();
-        let s = sig.get();
-        let doubles = [
-            s.orientation.w,
-            s.orientation.x,
-            s.orientation.y,
-            s.orientation.z,
-            s.roll_rad,
-            s.pitch_rad,
-            s.yaw_rad,
-            s.accel_mps2.x,
-            s.accel_mps2.y,
-            s.accel_mps2.z,
-            s.gyro_radps.x,
-            s.gyro_radps.y,
-            s.gyro_radps.z,
-            s.mag_ut.x,
-            s.mag_ut.y,
-            s.mag_ut.z,
-            s.temperature_c,
-            s.rate_hz,
-            sig.age_seconds(),
-        ];
-        let longs = [
-            sig.timestamp_ns() as i64,
-            i64::from(status_to_c(sig.status())),
-            sig.sequence() as i64,
-        ];
+        let (doubles, longs) = unsafe { &*(handle as *const PdImu) }
+            .0
+            .with_sample_latest(imu_snapshot_buffers);
         // SAFETY: Output arrays validated inside helpers.
         if unsafe {
             write_jdouble_array(env, out_doubles, &doubles)
@@ -662,6 +994,31 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_imuSample(
         } else {
             PDLIB_E_ARGUMENT
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_imuSampleDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    out_buf: jobject,
+) -> jint {
+    jni_guard_i32(|| {
+        if handle == 0 {
+            return PDLIB_E_ARGUMENT;
+        }
+        // SAFETY: Valid JNIEnv and direct ByteBuffer checked for 176 bytes.
+        let Some(dst) = (unsafe { direct_buf_ptr_mut(env, out_buf, (19 + 3) * 8) }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        // SAFETY: Valid `PdImu` handle.
+        let (doubles, longs) = unsafe { &*(handle as *const PdImu) }
+            .0
+            .with_sample_latest(imu_snapshot_buffers);
+        // SAFETY: Capacity >= 176 bytes verified above.
+        unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
+        PDLIB_OK
     })
 }
 
@@ -788,18 +1145,29 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_sensorScalar(
         if handle == 0 {
             return PDLIB_E_ARGUMENT;
         }
-        // SAFETY: Valid JVM string.
-        let Some(f) = (unsafe { jstring_to_string(env, field) }) else {
+        // SAFETY: Valid JVM string & `PdSensor` handle.
+        let Some((vals, longs)) = (unsafe {
+            with_jstring_str(env, field, |f| {
+                (&*(handle as *const PdSensor))
+                    .0
+                    .with_scalar_latest(f, |s, age_s, status| {
+                        if let Some(s) = s {
+                            (
+                                [s.value, age_s],
+                                [
+                                    s.timestamp_ns as i64,
+                                    i64::from(status_to_c(status)),
+                                    s.generation as i64,
+                                ],
+                            )
+                        } else {
+                            ([0.0, age_s], [0, i64::from(status_to_c(status)), 0])
+                        }
+                    })
+            })
+        }) else {
             return PDLIB_E_ARGUMENT;
         };
-        // SAFETY: Valid `PdSensor` handle.
-        let sig = unsafe { &*(handle as *const PdSensor) }.0.scalar(&f);
-        let vals = [sig.get(), sig.age_seconds()];
-        let longs = [
-            sig.timestamp_ns() as i64,
-            i64::from(status_to_c(sig.status())),
-            sig.sequence() as i64,
-        ];
         // SAFETY: Output arrays validated inside helpers.
         if unsafe {
             write_jdouble_array(env, out_val, &vals) && write_jlong_array(env, out_longs, &longs)
@@ -808,6 +1176,47 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_sensorScalar(
         } else {
             PDLIB_E_ARGUMENT
         }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_sensorScalarDirect(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    field_utf8: jobject,
+    out_buf: jobject,
+) -> jint {
+    jni_guard_i32(|| {
+        if handle == 0 {
+            return PDLIB_E_ARGUMENT;
+        }
+        // SAFETY: Valid direct ByteBuffers verified for UTF-8 and 40 bytes.
+        let (Some(f), Some(dst)) = (unsafe { direct_buf_str(env, field_utf8) }, unsafe {
+            direct_buf_ptr_mut(env, out_buf, (2 + 3) * 8)
+        }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        // SAFETY: Valid `PdSensor` handle.
+        let (vals, longs) = unsafe { &*(handle as *const PdSensor) }
+            .0
+            .with_scalar_latest(f, |s, age_s, status| {
+                if let Some(s) = s {
+                    (
+                        [s.value, age_s],
+                        [
+                            s.timestamp_ns as i64,
+                            i64::from(status_to_c(status)),
+                            s.generation as i64,
+                        ],
+                    )
+                } else {
+                    ([0.0, age_s], [0, i64::from(status_to_c(status)), 0])
+                }
+            });
+        // SAFETY: Capacity >= 40 bytes verified above.
+        unsafe { write_direct_doubles_longs(dst, &vals, &longs) };
+        PDLIB_OK
     })
 }
 
