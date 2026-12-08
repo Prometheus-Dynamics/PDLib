@@ -5,9 +5,7 @@
 //! reconnect with capped backoff, resource discovery, topic subscriptions, sample
 //! decoding, and synchronous action execution.
 
-use crate::decode::{
-    decode_board_fast_json, decode_detections_json, decode_orion_field, decode_outputs_json,
-};
+use crate::decode::PacketIngestor;
 use crate::error::{Error, Result};
 use crate::runtime::Runtime;
 use crate::target::selector_matches;
@@ -241,6 +239,7 @@ fn worker_loop(
         let mut subs: HashMap<String, ActiveSub> = HashMap::new();
         let mut helios_resources: Vec<String> = Vec::new();
         let mut lemnos_resources: Vec<String> = Vec::new();
+        let mut ingestor = PacketIngestor::new();
         let mut clock_offset_ns: i64 = orion.clock().map(|c| c.offset_ns).unwrap_or(0);
         let mut last_discover = Instant::now() - Duration::from_secs(10);
         let mut last_clock = Instant::now();
@@ -306,7 +305,7 @@ fn worker_loop(
 
             // Drain all active topic subscriptions
             for active in subs.values_mut() {
-                drain_subscription(active, &endpoint, clock_offset_ns, &runtime);
+                drain_subscription(active, &endpoint, clock_offset_ns, &runtime, &mut ingestor);
             }
 
             // Handle incoming commands from user threads
@@ -456,6 +455,7 @@ fn drain_subscription(
     endpoint: &str,
     clock_offset_ns: i64,
     runtime: &Runtime,
+    ingestor: &mut PacketIngestor,
 ) {
     if active.kind == SubKind::LemnosValues && active.fields.is_empty() {
         active.fields = active.sub.with_declaration(|decl| {
@@ -482,38 +482,38 @@ fn drain_subscription(
 
         match active.kind {
             SubKind::HeliosDetections => {
-                if let Ok(text) = std::str::from_utf8(sample.payload)
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-                {
-                    let mount = runtime.mount_for(&active.resource);
-                    let frame = decode_detections_json(&json, ts_ns, mount);
-                    runtime.route_pipeline_frame(endpoint, &active.resource, &frame);
-                }
+                ingestor.ingest_detections(
+                    endpoint,
+                    &active.resource,
+                    sample.payload,
+                    ts_ns,
+                    runtime,
+                );
             }
             SubKind::HeliosOutputs => {
-                if let Ok(text) = std::str::from_utf8(sample.payload)
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-                {
-                    let mount = runtime.mount_for(&active.resource);
-                    let frame = decode_outputs_json(&json, ts_ns, mount);
-                    runtime.route_pipeline_frame(endpoint, &active.resource, &frame);
-                }
+                ingestor.ingest_outputs(endpoint, &active.resource, sample.payload, ts_ns, runtime);
             }
             SubKind::HeliosBoardFast => {
-                if let Ok(text) = std::str::from_utf8(sample.payload)
-                    && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-                {
-                    let mount = runtime.mount_for(&active.resource);
-                    let fast = decode_board_fast_json(&json, ts_ns, mount);
-                    runtime.route_board_fast(endpoint, &active.resource, &fast);
-                }
+                ingestor.ingest_board_fast(
+                    endpoint,
+                    &active.resource,
+                    sample.payload,
+                    ts_ns,
+                    runtime,
+                );
             }
             SubKind::LemnosValues => {
                 let idx = usize::from(sample.field.0);
-                if let Some((field_name, field_ty)) = active.fields.get(idx)
-                    && let Some(val) = decode_orion_field(*field_ty, sample.payload)
-                {
-                    runtime.route_lemnos_field(endpoint, &active.resource, field_name, val, ts_ns);
+                if let Some((field_name, field_ty)) = active.fields.get(idx) {
+                    ingestor.ingest_lemnos_field(
+                        endpoint,
+                        &active.resource,
+                        field_name,
+                        *field_ty,
+                        sample.payload,
+                        ts_ns,
+                        runtime,
+                    );
                 }
             }
         }

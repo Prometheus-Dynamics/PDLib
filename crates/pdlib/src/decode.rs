@@ -1,12 +1,97 @@
 //! Decoders for HeliOS Raze, HeliOS ESP32, Daedalus custom pipeline outputs, and Lemnos binary topics.
 
+use crate::runtime::Runtime;
 use crate::types::{
     ImuSample, Point2d, Pose3d, PoseEstimate, Quaternion, TagDetection, Transform3d, ValueType,
     Vec3,
 };
 use crate::value::Value;
-use orion::topics::FieldType;
+pub use orion::topics::FieldType;
 use std::collections::HashMap;
+
+/// Stateful packet ingestor used by the Orion background worker thread to decode
+/// incoming Orion topic payloads and route them into [`Runtime`].
+#[derive(Default)]
+pub struct PacketIngestor {}
+
+impl PacketIngestor {
+    /// Construct a new packet ingestor.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    /// Decode and route a `<resource>.detections` JSON payload.
+    pub fn ingest_detections(
+        &mut self,
+        endpoint: &str,
+        resource: &str,
+        payload: &[u8],
+        ts_ns: u64,
+        runtime: &Runtime,
+    ) {
+        if let Ok(text) = std::str::from_utf8(payload)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            let mount = runtime.mount_for(resource);
+            let frame = decode_detections_json(&json, ts_ns, mount);
+            runtime.route_pipeline_frame(endpoint, resource, &frame);
+        }
+    }
+
+    /// Decode and route a `<resource>.outputs` JSON payload.
+    pub fn ingest_outputs(
+        &mut self,
+        endpoint: &str,
+        resource: &str,
+        payload: &[u8],
+        ts_ns: u64,
+        runtime: &Runtime,
+    ) {
+        if let Ok(text) = std::str::from_utf8(payload)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            let mount = runtime.mount_for(resource);
+            let frame = decode_outputs_json(&json, ts_ns, mount);
+            runtime.route_pipeline_frame(endpoint, resource, &frame);
+        }
+    }
+
+    /// Decode and route a `<resource>.board_fast` JSON payload.
+    pub fn ingest_board_fast(
+        &mut self,
+        endpoint: &str,
+        resource: &str,
+        payload: &[u8],
+        ts_ns: u64,
+        runtime: &Runtime,
+    ) {
+        if let Ok(text) = std::str::from_utf8(payload)
+            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
+        {
+            let mount = runtime.mount_for(resource);
+            let fast = decode_board_fast_json(&json, ts_ns, mount);
+            runtime.route_board_fast(endpoint, resource, &fast);
+        }
+    }
+
+    /// Decode and route a binary `lemnos.<dev>.values` field sample.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_lemnos_field(
+        &mut self,
+        endpoint: &str,
+        resource: &str,
+        field_name: &str,
+        field_ty: FieldType,
+        payload: &[u8],
+        ts_ns: u64,
+        runtime: &Runtime,
+    ) {
+        if let Some(val) = decode_orion_field(field_ty, payload) {
+            runtime.route_lemnos_field(endpoint, resource, field_name, val, ts_ns);
+        }
+    }
+}
 
 /// One decoded output port update from `<resource>.outputs` or `<resource>.detections`.
 #[derive(Clone, Debug, PartialEq)]

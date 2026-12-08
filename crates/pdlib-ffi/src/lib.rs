@@ -6,6 +6,8 @@
 
 #[cfg(feature = "jni")]
 pub mod jni;
+#[cfg(all(test, feature = "bench-alloc"))]
+mod perf_bench;
 pub mod types;
 
 pub use types::*;

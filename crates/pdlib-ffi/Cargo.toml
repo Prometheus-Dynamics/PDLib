@@ -15,6 +15,7 @@ doctest = false
 [features]
 default = ["jni"]
 jni = ["dep:jni-sys"]
+bench-alloc = []
 
 [dependencies]
 pdlib = { path = "../pdlib" }
