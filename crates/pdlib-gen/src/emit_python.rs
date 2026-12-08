@@ -30,7 +30,7 @@ fn emit_pyproject() -> String {
     format!(
         r#"# {GENERATED_BANNER}
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=80"]
 build-backend = "setuptools.build_meta"
 
 [project]

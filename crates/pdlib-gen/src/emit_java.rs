@@ -1224,7 +1224,7 @@ plugins {{
     id 'java-library'
 }}
 
-def wpilibVersion = findProperty('wpilibVersion') ?: '2026.2.1'
+def wpilibVersion = findProperty('wpilibVersion') ?: '2026.2.2'
 
 base {{
     archivesName = 'pdlib-wpilib'
@@ -1234,7 +1234,7 @@ dependencies {{
     api project(':pdlib-core')
     compileOnly "edu.wpi.first.wpimath:wpimath-java:${{wpilibVersion}}"
     compileOnly "edu.wpi.first.wpiunits:wpiunits-java:${{wpilibVersion}}"
-    compileOnly "com.fasterxml.jackson.core:jackson-annotations:2.18.2"
+    compileOnly "com.fasterxml.jackson.core:jackson-annotations:2.23"
 }}
 
 jar {{
