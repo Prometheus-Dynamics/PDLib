@@ -12,25 +12,42 @@ pub mod types;
 
 pub use types::*;
 
-use pdlib::{Config, Error, Imu, LedRing, Pipeline, Raze, Refreshable, Sensor, Signal, Value};
+use pdlib::{
+    Config, Error, Imu, ImuSample, LedRing, Pipeline, PoseEstimate, Raze, Refreshable, Sample,
+    Sensor, SignalStatus, TagDetection, Value,
+};
 use std::cell::RefCell;
-use std::ffi::{CStr, CString, c_char};
+use std::ffi::{CStr, c_char};
+use std::fmt::NumBuffer;
+use std::io::Write;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::time::Duration;
 
 thread_local! {
-    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+    static LAST_ERROR: RefCell<Vec<u8>> = RefCell::new(vec![0]);
+    static SCRATCH_JSON: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
 }
 
+#[cold]
+#[inline(never)]
 fn remember(msg: &str) {
-    let clean = CString::new(msg.replace('\0', " ")).unwrap_or_default();
-    LAST_ERROR.with(|slot| *slot.borrow_mut() = clean);
+    LAST_ERROR.with(|slot| {
+        let mut buf = slot.borrow_mut();
+        buf.clear();
+        buf.reserve(msg.len() + 1);
+        for &b in msg.as_bytes() {
+            buf.push(if b == 0 { b' ' } else { b });
+        }
+        buf.push(0);
+    });
 }
 
 struct Failed(i32, String);
 
 impl From<Error> for Failed {
+    #[cold]
+    #[inline(never)]
     fn from(err: Error) -> Self {
         let code = match err {
             Error::InvalidArgument(_) => PDLIB_E_ARGUMENT,
@@ -44,10 +61,13 @@ impl From<Error> for Failed {
     }
 }
 
+#[cold]
+#[inline(never)]
 fn arg_err(msg: &str) -> Failed {
     Failed(PDLIB_E_ARGUMENT, msg.to_owned())
 }
 
+#[inline]
 fn guarded(body: impl FnOnce() -> Result<i32, Failed>) -> i32 {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(code)) => code,
@@ -58,6 +78,222 @@ fn guarded(body: impl FnOnce() -> Result<i32, Failed>) -> i32 {
         Err(_) => {
             remember("pdlib panicked across FFI boundary");
             PDLIB_E_INTERNAL
+        }
+    }
+}
+
+/// Fixed-capacity stack `io::Write` buffer for zero-alloc float/scalar JSON formatting.
+struct StackBuf<const N: usize> {
+    buf: [u8; N],
+    len: usize,
+}
+
+impl<const N: usize> StackBuf<N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0; N],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl<const N: usize> Write for StackBuf<N> {
+    #[inline]
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let avail = N - self.len;
+        if data.len() > avail {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "stack buffer overflow",
+            ));
+        }
+        self.buf[self.len..self.len + data.len()].copy_from_slice(data);
+        self.len += data.len();
+        Ok(data.len())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// # Safety
+/// If `buf` is non-null, it must be writable for `cap` bytes. If `out_len` is non-null, it must be writable.
+#[inline]
+unsafe fn write_bytes_nul(
+    bytes: &[u8],
+    buf: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
+) -> Result<i32, Failed> {
+    if !out_len.is_null() {
+        // SAFETY: Caller guarantees `out_len` is writable.
+        unsafe { *out_len = bytes.len() };
+    }
+    if buf.is_null() || cap == 0 {
+        return Ok(PDLIB_OK);
+    }
+    if cap <= bytes.len() {
+        return Err(Failed(
+            PDLIB_E_BUFFER,
+            format!(
+                "buffer capacity {cap} too small for {} bytes + NUL",
+                bytes.len()
+            ),
+        ));
+    }
+    // SAFETY: Caller guarantees `buf` is writable for `cap > bytes.len()` bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    Ok(PDLIB_OK)
+}
+
+/// # Safety
+/// Output buffer contract identical to [`write_bytes_nul`].
+unsafe fn write_value_json_buf(
+    val: &Value,
+    buf: *mut c_char,
+    cap: usize,
+    out_len: *mut usize,
+) -> Result<i32, Failed> {
+    match val {
+        Value::Null => {
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(b"null", buf, cap, out_len) }
+        }
+        Value::Bool(b) => {
+            let s: &[u8] = if *b { b"true" } else { b"false" };
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(s, buf, cap, out_len) }
+        }
+        Value::Int(i) => {
+            let mut nb = NumBuffer::new();
+            let s = i.format_into(&mut nb);
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(s.as_bytes(), buf, cap, out_len) }
+        }
+        Value::Float(f) => {
+            if !f.is_finite() {
+                // SAFETY: Forwarding caller output buffer contract.
+                return unsafe { write_bytes_nul(b"null", buf, cap, out_len) };
+            }
+            let mut sb = StackBuf::<64>::new();
+            if serde_json::to_writer(&mut sb, f).is_ok() {
+                // SAFETY: Forwarding caller output buffer contract.
+                return unsafe { write_bytes_nul(sb.as_bytes(), buf, cap, out_len) };
+            }
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(b"null", buf, cap, out_len) }
+        }
+        Value::String(s) => SCRATCH_JSON.with(|cell| {
+            let mut tmp = cell.borrow_mut();
+            tmp.clear();
+            let _ = serde_json::to_writer(&mut *tmp, s);
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(&tmp, buf, cap, out_len) }
+        }),
+        Value::FloatArray(arr) => SCRATCH_JSON.with(|cell| {
+            let mut tmp = cell.borrow_mut();
+            tmp.clear();
+            let _ = serde_json::to_writer(&mut *tmp, arr);
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(&tmp, buf, cap, out_len) }
+        }),
+        Value::Bytes(bytes) => SCRATCH_JSON.with(|cell| {
+            let mut tmp = cell.borrow_mut();
+            tmp.clear();
+            let _ = serde_json::to_writer(&mut *tmp, bytes);
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(&tmp, buf, cap, out_len) }
+        }),
+        Value::Json(j) => SCRATCH_JSON.with(|cell| {
+            let mut tmp = cell.borrow_mut();
+            tmp.clear();
+            let _ = serde_json::to_writer(&mut *tmp, j);
+            // SAFETY: Forwarding caller output buffer contract.
+            unsafe { write_bytes_nul(&tmp, buf, cap, out_len) }
+        }),
+    }
+}
+
+#[inline]
+fn pose_from_snapshot(
+    sample: Option<&Sample<PoseEstimate>>,
+    age_s: f64,
+    status: SignalStatus,
+) -> PdPoseEstimate {
+    if let Some(s) = sample {
+        PdPoseEstimate::from_core(&s.value, age_s, s.generation, status)
+    } else {
+        PdPoseEstimate {
+            pose: PdPose3d {
+                translation: PdVec3::default(),
+                rotation: PdQuaternion::default(),
+            },
+            age_s,
+            status: status_to_c(status),
+            ..PdPoseEstimate::default()
+        }
+    }
+}
+
+#[inline]
+fn imu_from_snapshot(
+    sample: Option<&Sample<ImuSample>>,
+    age_s: f64,
+    status: SignalStatus,
+) -> PdImuSample {
+    if let Some(s) = sample {
+        PdImuSample::from_core(&s.value, s.timestamp_ns, age_s, s.generation, status)
+    } else {
+        PdImuSample {
+            orientation: PdQuaternion::default(),
+            age_s,
+            status: status_to_c(status),
+            ..PdImuSample::default()
+        }
+    }
+}
+
+#[inline]
+fn meta_from_snapshot(
+    sample: Option<&Sample<Value>>,
+    age_s: f64,
+    status: SignalStatus,
+) -> PdPortMeta {
+    if let Some(s) = sample {
+        let val = &s.value;
+        PdPortMeta {
+            value_type: value_type_to_c(val.value_type()),
+            status: status_to_c(status),
+            timestamp_ns: s.timestamp_ns,
+            age_s,
+            sequence: s.generation,
+            int_val: val.as_i64().unwrap_or(0),
+            float_val: val.as_f64().unwrap_or(0.0),
+            bool_val: u8::from(val.as_bool().unwrap_or(false)),
+            reserved: [0; 7],
+        }
+    } else {
+        PdPortMeta {
+            value_type: PDLIB_VAL_NULL,
+            status: status_to_c(status),
+            timestamp_ns: 0,
+            age_s,
+            sequence: 0,
+            int_val: 0,
+            float_val: 0.0,
+            bool_val: 0,
+            reserved: [0; 7],
         }
     }
 }
@@ -174,7 +410,7 @@ pub extern "C" fn pdlib_check_version(major: u32, minor: u32) -> i32 {
 /// Thread-local last error string (NUL-terminated UTF-8; empty string when no error).
 #[unsafe(no_mangle)]
 pub extern "C" fn pdlib_last_error() -> *const c_char {
-    LAST_ERROR.with(|slot| slot.borrow().as_ptr())
+    LAST_ERROR.with(|slot| slot.borrow().as_ptr().cast::<c_char>())
 }
 
 /// Optional runtime configuration helper.
@@ -327,9 +563,7 @@ pub unsafe extern "C" fn pdlib_raze_pose(raze: *const PdRaze, out: *mut PdPoseEs
         }
         // SAFETY: Validated non-null pointer.
         let r = unsafe { &*raze };
-        let sig = r.0.robot_pose();
-        let est = sig.get();
-        let val = PdPoseEstimate::from_core(&est, sig.age_seconds(), sig.sequence(), sig.status());
+        let val = r.0.with_pose_latest(pose_from_snapshot);
         // SAFETY: Validated non-null writable pointer.
         unsafe { *out = val };
         Ok(PDLIB_OK)
@@ -355,18 +589,20 @@ pub unsafe extern "C" fn pdlib_raze_tags(
         }
         // SAFETY: Validated non-null pointer.
         let r = unsafe { &*raze };
-        let sig = r.0.april_tags();
-        // SAFETY: Forwarding validated output pointers.
-        unsafe {
-            write_tags_signal(
-                &sig,
-                out_buf,
-                capacity,
-                out_len,
-                out_timestamp_ns,
-                out_status,
-            )
-        }
+        r.0.with_tags_latest(|sample, _, status| {
+            // SAFETY: Forwarding validated output pointers.
+            unsafe {
+                write_tags_snapshot(
+                    sample,
+                    status,
+                    out_buf,
+                    capacity,
+                    out_len,
+                    out_timestamp_ns,
+                    out_status,
+                )
+            }
+        })
     })
 }
 
@@ -566,9 +802,7 @@ pub unsafe extern "C" fn pdlib_pipeline_pose(
             return Err(arg_err("pipeline or out is null"));
         }
         // SAFETY: Non-null handle.
-        let sig = unsafe { &*pipeline }.0.pose();
-        let est = sig.get();
-        let val = PdPoseEstimate::from_core(&est, sig.age_seconds(), sig.sequence(), sig.status());
+        let val = unsafe { &*pipeline }.0.with_pose_latest(pose_from_snapshot);
         // SAFETY: Non-null writable pointer.
         unsafe { *out = val };
         Ok(PDLIB_OK)
@@ -592,9 +826,9 @@ pub unsafe extern "C" fn pdlib_pipeline_pose_on(
         // SAFETY: Valid NUL-terminated port name.
         let p = unsafe { read_cstr(port, "port")? };
         // SAFETY: Non-null handle.
-        let sig = unsafe { &*pipeline }.0.pose_on(p);
-        let est = sig.get();
-        let val = PdPoseEstimate::from_core(&est, sig.age_seconds(), sig.sequence(), sig.status());
+        let val = unsafe { &*pipeline }
+            .0
+            .with_pose_on_latest(p, pose_from_snapshot);
         // SAFETY: Non-null writable pointer.
         unsafe { *out = val };
         Ok(PDLIB_OK)
@@ -619,18 +853,22 @@ pub unsafe extern "C" fn pdlib_pipeline_tags(
             return Err(arg_err("pipeline is null"));
         }
         // SAFETY: Validated non-null pointer.
-        let sig = unsafe { &*pipeline }.0.april_tags();
-        // SAFETY: Forwarding validated pointers.
-        unsafe {
-            write_tags_signal(
-                &sig,
-                out_buf,
-                capacity,
-                out_len,
-                out_timestamp_ns,
-                out_status,
-            )
-        }
+        unsafe { &*pipeline }
+            .0
+            .with_tags_latest(|sample, _, status| {
+                // SAFETY: Forwarding validated pointers.
+                unsafe {
+                    write_tags_snapshot(
+                        sample,
+                        status,
+                        out_buf,
+                        capacity,
+                        out_len,
+                        out_timestamp_ns,
+                        out_status,
+                    )
+                }
+            })
     })
 }
 
@@ -655,18 +893,22 @@ pub unsafe extern "C" fn pdlib_pipeline_tags_on(
         // SAFETY: Validated NUL-terminated string.
         let p = unsafe { read_cstr(port, "port")? };
         // SAFETY: Validated non-null pointer.
-        let sig = unsafe { &*pipeline }.0.april_tags_on(p);
-        // SAFETY: Forwarding validated pointers.
-        unsafe {
-            write_tags_signal(
-                &sig,
-                out_buf,
-                capacity,
-                out_len,
-                out_timestamp_ns,
-                out_status,
-            )
-        }
+        unsafe { &*pipeline }
+            .0
+            .with_tags_on_latest(p, |sample, _, status| {
+                // SAFETY: Forwarding validated pointers.
+                unsafe {
+                    write_tags_snapshot(
+                        sample,
+                        status,
+                        out_buf,
+                        capacity,
+                        out_len,
+                        out_timestamp_ns,
+                        out_status,
+                    )
+                }
+            })
     })
 }
 
@@ -705,35 +947,21 @@ pub unsafe extern "C" fn pdlib_pipeline_output(
         }
         // SAFETY: Valid NUL-terminated string.
         let port_name = unsafe { read_cstr(port, "port")? };
+        let want_json = !json_buf.is_null() || !out_json_len.is_null();
         // SAFETY: Validated non-null pointer.
-        let sig = unsafe { &*pipeline }.0.output(port_name);
-        let status = sig.status();
-        let ts = sig.timestamp_ns();
-        let age_s = sig.age_seconds();
-        let sequence = sig.sequence();
-        let val = sig.get();
-        let meta = PdPortMeta {
-            value_type: value_type_to_c(val.value_type()),
-            status: status_to_c(status),
-            timestamp_ns: ts,
-            age_s,
-            sequence,
-            int_val: val.as_i64().unwrap_or(0),
-            float_val: val.as_f64().unwrap_or(0.0),
-            bool_val: u8::from(val.as_bool().unwrap_or(false)),
-            reserved: [0; 7],
-        };
-        // SAFETY: Validated non-null writable pointer.
-        unsafe { *out_meta = meta };
-        if !json_buf.is_null() || !out_json_len.is_null() {
-            let text = match &val {
-                Value::String(s) => serde_json::to_string(s).unwrap_or_default(),
-                _ => val.as_json().to_string(),
-            };
-            // SAFETY: Caller guarantees buffer contract.
-            unsafe { write_utf8_buf(&text, json_buf, json_cap, out_json_len)? };
-        }
-        Ok(PDLIB_OK)
+        unsafe { &*pipeline }
+            .0
+            .with_output_latest(port_name, |sample, age_s, status| {
+                let meta = meta_from_snapshot(sample, age_s, status);
+                // SAFETY: Validated non-null writable pointer.
+                unsafe { *out_meta = meta };
+                if want_json {
+                    let val_ref = sample.map_or(&Value::Null, |s| &s.value);
+                    // SAFETY: Caller guarantees buffer contract.
+                    unsafe { write_value_json_buf(val_ref, json_buf, json_cap, out_json_len)? };
+                }
+                Ok(PDLIB_OK)
+            })
     })
 }
 
@@ -757,22 +985,46 @@ pub unsafe extern "C" fn pdlib_pipeline_output_f64_vec(
         // SAFETY: Valid NUL-terminated string.
         let port_name = unsafe { read_cstr(port, "port")? };
         // SAFETY: Validated non-null pointer.
-        let sig = unsafe { &*pipeline }.0.output(port_name);
-        if !out_status.is_null() {
-            // SAFETY: Non-null writable pointer.
-            unsafe { *out_status = status_to_c(sig.status()) };
-        }
-        let vec = sig.as_f64_vec().unwrap_or_default();
-        if !out_len.is_null() {
-            // SAFETY: Non-null writable pointer.
-            unsafe { *out_len = vec.len() };
-        }
-        if !out_buf.is_null() && capacity > 0 {
-            let n = vec.len().min(capacity);
-            // SAFETY: Caller guarantees `out_buf` writable for `capacity` elements.
-            unsafe { std::ptr::copy_nonoverlapping(vec.as_ptr(), out_buf, n) };
-        }
-        Ok(PDLIB_OK)
+        unsafe { &*pipeline }
+            .0
+            .with_output_latest(port_name, |sample, _, status| {
+                if !out_status.is_null() {
+                    // SAFETY: Non-null writable pointer.
+                    unsafe { *out_status = status_to_c(status) };
+                }
+                match sample.map(|s| &s.value) {
+                    Some(Value::FloatArray(slice)) => {
+                        if !out_len.is_null() {
+                            // SAFETY: Non-null writable pointer.
+                            unsafe { *out_len = slice.len() };
+                        }
+                        if !out_buf.is_null() && capacity > 0 {
+                            let n = slice.len().min(capacity);
+                            // SAFETY: Caller guarantees `out_buf` writable for `capacity` elements.
+                            unsafe { std::ptr::copy_nonoverlapping(slice.as_ptr(), out_buf, n) };
+                        }
+                    }
+                    Some(val) => {
+                        let vec = val.as_f64_vec().unwrap_or_default();
+                        if !out_len.is_null() {
+                            // SAFETY: Non-null writable pointer.
+                            unsafe { *out_len = vec.len() };
+                        }
+                        if !out_buf.is_null() && capacity > 0 {
+                            let n = vec.len().min(capacity);
+                            // SAFETY: Caller guarantees `out_buf` writable for `capacity` elements.
+                            unsafe { std::ptr::copy_nonoverlapping(vec.as_ptr(), out_buf, n) };
+                        }
+                    }
+                    None => {
+                        if !out_len.is_null() {
+                            // SAFETY: Non-null writable pointer.
+                            unsafe { *out_len = 0 };
+                        }
+                    }
+                }
+                Ok(PDLIB_OK)
+            })
     })
 }
 
@@ -909,15 +1161,7 @@ pub unsafe extern "C" fn pdlib_imu_sample(imu: *const PdImu, out: *mut PdImuSamp
             return Err(arg_err("imu or out is null"));
         }
         // SAFETY: Validated non-null handle.
-        let sig = unsafe { &*imu }.0.sample();
-        let s = sig.get();
-        let cval = PdImuSample::from_core(
-            &s,
-            sig.timestamp_ns(),
-            sig.age_seconds(),
-            sig.sequence(),
-            sig.status(),
-        );
+        let cval = unsafe { &*imu }.0.with_sample_latest(imu_from_snapshot);
         // SAFETY: Validated non-null writable pointer.
         unsafe { *out = cval };
         Ok(PDLIB_OK)
@@ -1113,15 +1357,29 @@ pub unsafe extern "C" fn pdlib_sensor_scalar(
         // SAFETY: Valid NUL-terminated string.
         let f = unsafe { read_cstr(field, "field")? };
         // SAFETY: Validated non-null handle.
-        let sig = unsafe { &*sensor }.0.scalar(f);
-        let sample = PdScalarSample {
-            value: sig.get(),
-            timestamp_ns: sig.timestamp_ns(),
-            age_s: sig.age_seconds(),
-            sequence: sig.sequence(),
-            status: status_to_c(sig.status()),
-            reserved: 0,
-        };
+        let sample = unsafe { &*sensor }
+            .0
+            .with_scalar_latest(f, |s, age_s, status| {
+                if let Some(s) = s {
+                    PdScalarSample {
+                        value: s.value,
+                        timestamp_ns: s.timestamp_ns,
+                        age_s,
+                        sequence: s.generation,
+                        status: status_to_c(status),
+                        reserved: 0,
+                    }
+                } else {
+                    PdScalarSample {
+                        value: 0.0,
+                        timestamp_ns: 0,
+                        age_s,
+                        sequence: 0,
+                        status: status_to_c(status),
+                        reserved: 0,
+                    }
+                }
+            });
         // SAFETY: Validated non-null writable pointer.
         unsafe { *out = sample };
         Ok(PDLIB_OK)
@@ -1669,30 +1927,34 @@ impl SimFacade {
 
 /// # Safety
 /// Output pointers must be null or writable according to capacity.
-unsafe fn write_tags_signal(
-    sig: &Signal<Vec<pdlib::TagDetection>>,
+unsafe fn write_tags_snapshot(
+    sample: Option<&Sample<Vec<TagDetection>>>,
+    status: SignalStatus,
     out_buf: *mut PdTagDetection,
     capacity: usize,
     out_len: *mut usize,
     out_timestamp_ns: *mut u64,
     out_status: *mut i32,
 ) -> Result<i32, Failed> {
-    let tags = sig.get();
+    let (tags, ts): (&[TagDetection], u64) = match sample {
+        Some(s) => (s.value.as_slice(), s.timestamp_ns),
+        None => (&[], 0),
+    };
     if !out_len.is_null() {
         // SAFETY: Caller guarantees writable pointer.
         unsafe { *out_len = tags.len() };
     }
     if !out_timestamp_ns.is_null() {
         // SAFETY: Caller guarantees writable pointer.
-        unsafe { *out_timestamp_ns = sig.timestamp_ns() };
+        unsafe { *out_timestamp_ns = ts };
     }
     if !out_status.is_null() {
         // SAFETY: Caller guarantees writable pointer.
-        unsafe { *out_status = status_to_c(sig.status()) };
+        unsafe { *out_status = status_to_c(status) };
     }
     if !out_buf.is_null() && capacity > 0 {
         let n = tags.len().min(capacity);
-        for (i, tag) in tags.iter().take(n).enumerate() {
+        for (i, tag) in tags[..n].iter().enumerate() {
             // SAFETY: Caller guarantees `out_buf` writable for `capacity` elements.
             unsafe { *out_buf.add(i) = PdTagDetection::from(tag) };
         }

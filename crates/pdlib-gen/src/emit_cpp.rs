@@ -275,15 +275,32 @@ private:
 }};
 
 inline std::vector<SignalStatus> refresh_all(std::span<const SignalHandle *const> signals) {{
+    const size_t count = signals.size();
+    std::vector<SignalStatus> out;
+    out.reserve(count);
+    if (count == 0) {{
+        return out;
+    }}
+    if (count <= 16) {{
+        PdSignal *ptrs[16];
+        int32_t raw_status[16];
+        for (size_t i = 0; i < count; ++i) {{
+            ptrs[i] = signals[i] ? signals[i]->raw() : nullptr;
+            raw_status[i] = PDLIB_SIGNAL_NOT_AVAILABLE;
+        }}
+        detail::check_rc(pdlib_refresh_all(ptrs, count, raw_status));
+        for (size_t i = 0; i < count; ++i) {{
+            out.push_back(static_cast<SignalStatus>(raw_status[i]));
+        }}
+        return out;
+    }}
     std::vector<PdSignal *> ptrs;
-    ptrs.reserve(signals.size());
+    ptrs.reserve(count);
     for (const SignalHandle *s : signals) {{
         ptrs.push_back(s ? s->raw() : nullptr);
     }}
-    std::vector<int32_t> raw_status(ptrs.size(), PDLIB_SIGNAL_NOT_AVAILABLE);
-    detail::check_rc(pdlib_refresh_all(ptrs.data(), ptrs.size(), raw_status.data()));
-    std::vector<SignalStatus> out;
-    out.reserve(raw_status.size());
+    std::vector<int32_t> raw_status(count, PDLIB_SIGNAL_NOT_AVAILABLE);
+    detail::check_rc(pdlib_refresh_all(ptrs.data(), count, raw_status.data()));
     for (int32_t st : raw_status) {{
         out.push_back(static_cast<SignalStatus>(st));
     }}
@@ -357,7 +374,7 @@ public:
         : pipe_(std::move(pipe)), port_(std::move(port)) {{}}
 
     PortSignal &Refresh() {{
-        latest_ = peek();
+        read_into(latest_);
         updated_ = latest_.sequence > last_seq_;
         last_seq_ = latest_.sequence;
         refreshed_ = true;
@@ -366,62 +383,99 @@ public:
     PortSignal &refresh() {{ return Refresh(); }}
 
     [[nodiscard]] PortValue Get() const {{ return refreshed_ ? latest_ : peek(); }}
-    [[nodiscard]] std::optional<double> AsDouble() const {{ return Get().as_f64(); }}
-    [[nodiscard]] double AsDouble(double fallback) const {{ return Get().as_f64().value_or(fallback); }}
+    [[nodiscard]] std::optional<double> AsDouble() const {{ return refreshed_ ? latest_.as_f64() : peek().as_f64(); }}
+    [[nodiscard]] double AsDouble(double fallback) const {{
+        return (refreshed_ ? latest_.as_f64() : peek().as_f64()).value_or(fallback);
+    }}
     [[nodiscard]] double AsDoubleOrThrow(double max_age_s = -1.0) const {{
-        auto cur = Get();
+        if (refreshed_) {{
+            detail::require_fresh(latest_.status, latest_.age_s, max_age_s, port_);
+            auto v = latest_.as_f64();
+            if (!v) throw SignalException(latest_.status, port_ + ": type mismatch (expected double)");
+            return *v;
+        }}
+        auto cur = peek();
         detail::require_fresh(cur.status, cur.age_s, max_age_s, port_);
         auto v = cur.as_f64();
         if (!v) throw SignalException(cur.status, port_ + ": type mismatch (expected double)");
         return *v;
     }}
     [[nodiscard]] int64_t AsIntOrThrow(double max_age_s = -1.0) const {{
-        auto cur = Get();
+        if (refreshed_) {{
+            detail::require_fresh(latest_.status, latest_.age_s, max_age_s, port_);
+            auto v = latest_.as_i64();
+            if (!v) throw SignalException(latest_.status, port_ + ": type mismatch (expected int64)");
+            return *v;
+        }}
+        auto cur = peek();
         detail::require_fresh(cur.status, cur.age_s, max_age_s, port_);
         auto v = cur.as_i64();
         if (!v) throw SignalException(cur.status, port_ + ": type mismatch (expected int64)");
         return *v;
     }}
     [[nodiscard]] bool AsBoolOrThrow(double max_age_s = -1.0) const {{
-        auto cur = Get();
+        if (refreshed_) {{
+            detail::require_fresh(latest_.status, latest_.age_s, max_age_s, port_);
+            auto v = latest_.as_bool();
+            if (!v) throw SignalException(latest_.status, port_ + ": type mismatch (expected bool)");
+            return *v;
+        }}
+        auto cur = peek();
         detail::require_fresh(cur.status, cur.age_s, max_age_s, port_);
         auto v = cur.as_bool();
         if (!v) throw SignalException(cur.status, port_ + ": type mismatch (expected bool)");
         return *v;
     }}
-    [[nodiscard]] double AgeSeconds() const noexcept {{ return Get().age_s; }}
+    [[nodiscard]] double AgeSeconds() const noexcept {{ return refreshed_ ? latest_.age_s : peek().age_s; }}
     [[nodiscard]] double AgeMs() const noexcept {{ double s = AgeSeconds(); return std::isfinite(s) ? s * 1e3 : s; }}
-    [[nodiscard]] bool IsPresent() const noexcept {{ return Get().sequence > 0; }}
+    [[nodiscard]] bool IsPresent() const noexcept {{ return (refreshed_ ? latest_.sequence : peek().sequence) > 0; }}
     [[nodiscard]] bool IsFresh(double max_age_s = 0.25) const noexcept {{
-        auto cur = Get();
+        if (refreshed_) {{
+            return latest_.status == SignalStatus::Ok && latest_.age_s <= max_age_s;
+        }}
+        auto cur = peek();
         return cur.status == SignalStatus::Ok && cur.age_s <= max_age_s;
     }}
     [[nodiscard]] bool IsStale(double max_age_s = 0.25) const noexcept {{ return !IsFresh(max_age_s); }}
     [[nodiscard]] bool HasUpdated() const noexcept {{ return refreshed_ ? updated_ : (peek().sequence > last_seq_); }}
-    [[nodiscard]] uint64_t Sequence() const noexcept {{ return Get().sequence; }}
-    [[nodiscard]] uint64_t TimestampNs() const noexcept {{ return Get().timestamp_ns; }}
+    [[nodiscard]] uint64_t Sequence() const noexcept {{ return refreshed_ ? latest_.sequence : peek().sequence; }}
+    [[nodiscard]] uint64_t TimestampNs() const noexcept {{ return refreshed_ ? latest_.timestamp_ns : peek().timestamp_ns; }}
     [[nodiscard]] double TimestampSeconds() const noexcept {{ return static_cast<double>(TimestampNs()) * 1e-9; }}
-    [[nodiscard]] SignalStatus Status() const noexcept {{ return Get().status; }}
+    [[nodiscard]] SignalStatus Status() const noexcept {{ return refreshed_ ? latest_.status : peek().status; }}
 
 private:
-    [[nodiscard]] PortValue peek() const {{
+    void read_into(PortValue &dst) const {{
         PdPortMeta meta{{}};
+        char stack_buf[256];
         size_t len = 0;
-        detail::check_rc(pdlib_pipeline_output(pipe_.get(), port_.c_str(), &meta, nullptr, 0, &len));
-        std::string buf(len + 1, '\0');
-        detail::check_rc(pdlib_pipeline_output(pipe_.get(), port_.c_str(), &meta, buf.data(), buf.size(), &len));
-        buf.resize(len);
-        return PortValue{{
-            static_cast<ValueType>(meta.value_type),
-            static_cast<SignalStatus>(meta.status),
-            meta.timestamp_ns,
-            meta.age_s,
-            meta.sequence,
-            meta.bool_val != 0,
-            meta.int_val,
-            meta.float_val,
-            std::move(buf),
-        }};
+        int32_t rc = pdlib_pipeline_output(
+            pipe_.get(), port_.c_str(), &meta, stack_buf, sizeof(stack_buf), &len
+        );
+        if (rc == PDLIB_OK) {{
+            dst.json.assign(stack_buf, len);
+        }} else if (rc == PDLIB_E_BUFFER) {{
+            dst.json.resize(len + 1);
+            detail::check_rc(pdlib_pipeline_output(
+                pipe_.get(), port_.c_str(), &meta, dst.json.data(), dst.json.size(), &len
+            ));
+            dst.json.resize(len);
+        }} else {{
+            detail::check_rc(rc);
+        }}
+        dst.type = static_cast<ValueType>(meta.value_type);
+        dst.status = static_cast<SignalStatus>(meta.status);
+        dst.timestamp_ns = meta.timestamp_ns;
+        dst.age_s = meta.age_s;
+        dst.sequence = meta.sequence;
+        dst.bool_val = meta.bool_val != 0;
+        dst.int_val = meta.int_val;
+        dst.float_val = meta.float_val;
+    }}
+
+    [[nodiscard]] PortValue peek() const {{
+        PortValue out{{}};
+        read_into(out);
+        return out;
     }}
 
     std::shared_ptr<PdPipeline> pipe_;
@@ -458,13 +512,15 @@ public:
     [[nodiscard]] PortSignal output(std::string_view port) const {{ return Output(port); }}
 
     [[nodiscard]] std::vector<PdTagDetection> april_tags() const {{
+        PdTagDetection stack[16];
         size_t n = 0;
-        detail::check_rc(pdlib_pipeline_tags(handle_.get(), nullptr, 0, &n, nullptr, nullptr));
-        std::vector<PdTagDetection> out(n);
-        if (n > 0) {{
-            detail::check_rc(pdlib_pipeline_tags(handle_.get(), out.data(), n, &n, nullptr, nullptr));
-            out.resize(n);
+        detail::check_rc(pdlib_pipeline_tags(handle_.get(), stack, 16, &n, nullptr, nullptr));
+        if (n <= 16) {{
+            return std::vector<PdTagDetection>(stack, stack + n);
         }}
+        std::vector<PdTagDetection> out(n);
+        detail::check_rc(pdlib_pipeline_tags(handle_.get(), out.data(), n, &n, nullptr, nullptr));
+        out.resize(n);
         return out;
     }}
 
@@ -528,13 +584,15 @@ public:
     }}
 
     [[nodiscard]] std::vector<PdTagDetection> april_tags() const {{
+        PdTagDetection stack[16];
         size_t n = 0;
-        detail::check_rc(pdlib_raze_tags(handle_.get(), nullptr, 0, &n, nullptr, nullptr));
-        std::vector<PdTagDetection> out(n);
-        if (n > 0) {{
-            detail::check_rc(pdlib_raze_tags(handle_.get(), out.data(), n, &n, nullptr, nullptr));
-            out.resize(n);
+        detail::check_rc(pdlib_raze_tags(handle_.get(), stack, 16, &n, nullptr, nullptr));
+        if (n <= 16) {{
+            return std::vector<PdTagDetection>(stack, stack + n);
         }}
+        std::vector<PdTagDetection> out(n);
+        detail::check_rc(pdlib_raze_tags(handle_.get(), out.data(), n, &n, nullptr, nullptr));
+        out.resize(n);
         return out;
     }}
 

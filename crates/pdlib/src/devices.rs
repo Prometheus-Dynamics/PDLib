@@ -7,7 +7,7 @@ use crate::decode::decode_detections_json;
 use crate::error::{Error, Result};
 use crate::orion_worker::WorkerAction;
 use crate::runtime::{ImuState, LedState, PipelineState, SensorState, global, is_simulated};
-use crate::signal::Signal;
+use crate::signal::{Sample, Signal, SignalStatus};
 use crate::target::TargetSpec;
 use crate::types::{
     ImuSample, LedPattern, PortInfo, PoseEstimate, Quaternion, TagDetection, Transform3d, Vec3,
@@ -78,13 +78,40 @@ impl Raze {
         )
     }
 
+    /// Borrow the latest default robot pose snapshot with zero allocations or clones.
+    pub fn with_pose_latest<R>(
+        &self,
+        f: impl FnOnce(Option<&Sample<PoseEstimate>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.default_pipeline.pose.with_latest(|s, conn| {
+            let (age, st) = self
+                .default_pipeline
+                .pose
+                .age_and_status(s.map(|x| x.received_ns), conn);
+            f(s, age, st)
+        })
+    }
+
+    /// Borrow the latest default AprilTag detections snapshot with zero allocations or clones.
+    pub fn with_tags_latest<R>(
+        &self,
+        f: impl FnOnce(Option<&Sample<Vec<TagDetection>>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.default_pipeline.tags.with_latest(|s, conn| {
+            let (age, st) = self
+                .default_pipeline
+                .tags
+                .age_and_status(s.map(|x| x.received_ns), conn);
+            f(s, age, st)
+        })
+    }
+
     /// True if the latest detections contain fiducial `id`.
     #[must_use]
     pub fn has_tag(&self, id: i32) -> bool {
         self.default_pipeline
             .tags
-            .latest()
-            .is_some_and(|s| s.value.iter().any(|t| t.id == id))
+            .with_latest(|s, _| s.is_some_and(|x| x.value.iter().any(|t| t.id == id)))
     }
 
     /// List available pipeline / graph names on this board.
@@ -310,13 +337,109 @@ impl Pipeline {
         )
     }
 
+    /// Borrow the latest default pose snapshot for this pipeline with zero allocations or clones.
+    pub fn with_pose_latest<R>(
+        &self,
+        f: impl FnOnce(Option<&Sample<PoseEstimate>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.pose.with_latest(|s, conn| {
+            let (age, st) = self
+                .state
+                .pose
+                .age_and_status(s.map(|x| x.received_ns), conn);
+            f(s, age, st)
+        })
+    }
+
+    /// Borrow the latest pose snapshot from a custom output port with zero allocations or clones.
+    pub fn with_pose_on_latest<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&Sample<PoseEstimate>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.with_custom_pose_slot(port, |slot| {
+            if let Some(slot) = slot {
+                slot.with_latest(|s, conn| {
+                    let (age, st) = slot.age_and_status(s.map(|x| x.received_ns), conn);
+                    f(s, age, st)
+                })
+            } else {
+                let st = if self.state.pose.is_connected() {
+                    SignalStatus::NotAvailable
+                } else {
+                    SignalStatus::Disconnected
+                };
+                f(None, f64::INFINITY, st)
+            }
+        })
+    }
+
+    /// Borrow the latest AprilTag detections snapshot with zero allocations or clones.
+    pub fn with_tags_latest<R>(
+        &self,
+        f: impl FnOnce(Option<&Sample<Vec<TagDetection>>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.tags.with_latest(|s, conn| {
+            let (age, st) = self
+                .state
+                .tags
+                .age_and_status(s.map(|x| x.received_ns), conn);
+            f(s, age, st)
+        })
+    }
+
+    /// Borrow the latest AprilTag detections from a custom output port with zero allocations or clones.
+    pub fn with_tags_on_latest<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&Sample<Vec<TagDetection>>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.with_custom_tags_slot(port, |slot| {
+            if let Some(slot) = slot {
+                slot.with_latest(|s, conn| {
+                    let (age, st) = slot.age_and_status(s.map(|x| x.received_ns), conn);
+                    f(s, age, st)
+                })
+            } else {
+                let st = if self.state.tags.is_connected() {
+                    SignalStatus::NotAvailable
+                } else {
+                    SignalStatus::Disconnected
+                };
+                f(None, f64::INFINITY, st)
+            }
+        })
+    }
+
+    /// Borrow the latest generic output port snapshot with zero allocations or clones.
+    pub fn with_output_latest<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&Sample<Value>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.with_output_slot(port, |slot| {
+            if let Some(slot) = slot {
+                slot.with_latest(|s, conn| {
+                    let (age, st) = slot.age_and_status(s.map(|x| x.received_ns), conn);
+                    f(s, age, st)
+                })
+            } else {
+                let st = if self.state.pose.is_connected() {
+                    SignalStatus::NotAvailable
+                } else {
+                    SignalStatus::Disconnected
+                };
+                f(None, f64::INFINITY, st)
+            }
+        })
+    }
+
     /// True if this pipeline's latest detections contain fiducial `id`.
     #[must_use]
     pub fn has_tag(&self, id: i32) -> bool {
         self.state
             .tags
-            .latest()
-            .is_some_and(|s| s.value.iter().any(|t| t.id == id))
+            .with_latest(|s, _| s.is_some_and(|x| x.value.iter().any(|t| t.id == id)))
     }
 
     /// Set a runtime parameter / node knob on this pipeline.
@@ -432,10 +555,26 @@ impl Imu {
         )
     }
 
+    /// Borrow the latest IMU sample snapshot with zero allocations or clones.
+    pub fn with_sample_latest<R>(
+        &self,
+        f: impl FnOnce(Option<&Sample<ImuSample>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.sample.with_latest(|s, conn| {
+            let (age, st) = self
+                .state
+                .sample
+                .age_and_status(s.map(|x| x.received_ns), conn);
+            f(s, age, st)
+        })
+    }
+
     /// Reported IMU update rate in Hz.
     #[must_use]
     pub fn rate_hz(&self) -> f64 {
-        self.state.sample.latest().map_or(0.0, |s| s.value.rate_hz)
+        self.state
+            .sample
+            .with_latest(|s, _| s.map_or(0.0, |x| x.value.rate_hz))
     }
 
     /// Zero the yaw reference frame at the current heading.
@@ -540,6 +679,29 @@ impl Sensor {
         let spec = TargetSpec::parse(target.as_ref());
         let state = global().get_or_create_sensor(&spec);
         Self { spec, state }
+    }
+
+    /// Borrow the latest numeric scalar sample snapshot with zero allocations or clones.
+    pub fn with_scalar_latest<R>(
+        &self,
+        field: &str,
+        f: impl FnOnce(Option<&Sample<f64>>, f64, SignalStatus) -> R,
+    ) -> R {
+        self.state.with_scalar_slot(field, |slot| {
+            if let Some(slot) = slot {
+                slot.with_latest(|s, conn| {
+                    let (age, st) = slot.age_and_status(s.map(|x| x.received_ns), conn);
+                    f(s, age, st)
+                })
+            } else {
+                let st = if self.is_connected() {
+                    SignalStatus::NotAvailable
+                } else {
+                    SignalStatus::Disconnected
+                };
+                f(None, f64::INFINITY, st)
+            }
+        })
     }
 
     /// Numeric scalar signal for `field` (e.g. `"bus_voltage"`, `"temperature"`, `"fps"`).
