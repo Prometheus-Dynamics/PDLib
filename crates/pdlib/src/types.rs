@@ -413,7 +413,7 @@ impl Point2d {
 }
 
 /// Single AprilTag / fiducial detection.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct TagDetection {
     /// Fiducial tag ID.
     pub id: i32,

@@ -1,6 +1,6 @@
 //! Decoders for HeliOS Raze, HeliOS ESP32, Daedalus custom pipeline outputs, and Lemnos binary topics.
 
-use crate::runtime::Runtime;
+pub use crate::fast_decode::PacketIngestor;
 use crate::types::{
     ImuSample, Point2d, Pose3d, PoseEstimate, Quaternion, TagDetection, Transform3d, ValueType,
     Vec3,
@@ -8,90 +8,6 @@ use crate::types::{
 use crate::value::Value;
 pub use orion::topics::FieldType;
 use std::collections::HashMap;
-
-/// Stateful packet ingestor used by the Orion background worker thread to decode
-/// incoming Orion topic payloads and route them into [`Runtime`].
-#[derive(Default)]
-pub struct PacketIngestor {}
-
-impl PacketIngestor {
-    /// Construct a new packet ingestor.
-    #[must_use]
-    pub fn new() -> Self {
-        Self {}
-    }
-
-    /// Decode and route a `<resource>.detections` JSON payload.
-    pub fn ingest_detections(
-        &mut self,
-        endpoint: &str,
-        resource: &str,
-        payload: &[u8],
-        ts_ns: u64,
-        runtime: &Runtime,
-    ) {
-        if let Ok(text) = std::str::from_utf8(payload)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-        {
-            let mount = runtime.mount_for(resource);
-            let frame = decode_detections_json(&json, ts_ns, mount);
-            runtime.route_pipeline_frame(endpoint, resource, &frame);
-        }
-    }
-
-    /// Decode and route a `<resource>.outputs` JSON payload.
-    pub fn ingest_outputs(
-        &mut self,
-        endpoint: &str,
-        resource: &str,
-        payload: &[u8],
-        ts_ns: u64,
-        runtime: &Runtime,
-    ) {
-        if let Ok(text) = std::str::from_utf8(payload)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-        {
-            let mount = runtime.mount_for(resource);
-            let frame = decode_outputs_json(&json, ts_ns, mount);
-            runtime.route_pipeline_frame(endpoint, resource, &frame);
-        }
-    }
-
-    /// Decode and route a `<resource>.board_fast` JSON payload.
-    pub fn ingest_board_fast(
-        &mut self,
-        endpoint: &str,
-        resource: &str,
-        payload: &[u8],
-        ts_ns: u64,
-        runtime: &Runtime,
-    ) {
-        if let Ok(text) = std::str::from_utf8(payload)
-            && let Ok(json) = serde_json::from_str::<serde_json::Value>(text)
-        {
-            let mount = runtime.mount_for(resource);
-            let fast = decode_board_fast_json(&json, ts_ns, mount);
-            runtime.route_board_fast(endpoint, resource, &fast);
-        }
-    }
-
-    /// Decode and route a binary `lemnos.<dev>.values` field sample.
-    #[allow(clippy::too_many_arguments)]
-    pub fn ingest_lemnos_field(
-        &mut self,
-        endpoint: &str,
-        resource: &str,
-        field_name: &str,
-        field_ty: FieldType,
-        payload: &[u8],
-        ts_ns: u64,
-        runtime: &Runtime,
-    ) {
-        if let Some(val) = decode_orion_field(field_ty, payload) {
-            runtime.route_lemnos_field(endpoint, resource, field_name, val, ts_ns);
-        }
-    }
-}
 
 /// One decoded output port update from `<resource>.outputs` or `<resource>.detections`.
 #[derive(Clone, Debug, PartialEq)]
@@ -129,21 +45,67 @@ pub struct DecodedPipelineFrame {
 /// Parse a type name string from `helios-api`'s `<resource>.outputs` JSON into [`ValueType`].
 #[must_use]
 pub fn parse_value_type_hint(type_str: &str) -> Option<ValueType> {
-    match type_str.trim().to_ascii_lowercase().as_str() {
-        "null" | "none" | "unit" => Some(ValueType::Null),
-        "bool" | "boolean" => Some(ValueType::Bool),
-        "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" | "isize" | "usize" => {
-            Some(ValueType::Int)
-        }
-        "float" | "f32" | "f64" | "double" | "number" => Some(ValueType::Float),
-        "str" | "string" | "text" => Some(ValueType::String),
-        "f64[]" | "f32[]" | "float[]" | "float_array" | "vec<f64>" | "number[]" => {
-            Some(ValueType::FloatArray)
-        }
-        "bytes" | "u8[]" | "binary" => Some(ValueType::Bytes),
-        "json" | "object" | "array" | "struct" => Some(ValueType::Json),
-        _ => None,
+    let s = type_str.trim();
+    if s.eq_ignore_ascii_case("f64")
+        || s.eq_ignore_ascii_case("f32")
+        || s.eq_ignore_ascii_case("float")
+        || s.eq_ignore_ascii_case("double")
+        || s.eq_ignore_ascii_case("number")
+    {
+        return Some(ValueType::Float);
     }
+    if s.eq_ignore_ascii_case("bool") || s.eq_ignore_ascii_case("boolean") {
+        return Some(ValueType::Bool);
+    }
+    if s.eq_ignore_ascii_case("i64")
+        || s.eq_ignore_ascii_case("int")
+        || s.eq_ignore_ascii_case("i32")
+        || s.eq_ignore_ascii_case("u64")
+        || s.eq_ignore_ascii_case("u32")
+        || s.eq_ignore_ascii_case("i16")
+        || s.eq_ignore_ascii_case("u16")
+        || s.eq_ignore_ascii_case("i8")
+        || s.eq_ignore_ascii_case("u8")
+        || s.eq_ignore_ascii_case("isize")
+        || s.eq_ignore_ascii_case("usize")
+    {
+        return Some(ValueType::Int);
+    }
+    if s.eq_ignore_ascii_case("string")
+        || s.eq_ignore_ascii_case("str")
+        || s.eq_ignore_ascii_case("text")
+    {
+        return Some(ValueType::String);
+    }
+    if s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("unit")
+    {
+        return Some(ValueType::Null);
+    }
+    if s.eq_ignore_ascii_case("f64[]")
+        || s.eq_ignore_ascii_case("f32[]")
+        || s.eq_ignore_ascii_case("float[]")
+        || s.eq_ignore_ascii_case("float_array")
+        || s.eq_ignore_ascii_case("vec<f64>")
+        || s.eq_ignore_ascii_case("number[]")
+    {
+        return Some(ValueType::FloatArray);
+    }
+    if s.eq_ignore_ascii_case("bytes")
+        || s.eq_ignore_ascii_case("u8[]")
+        || s.eq_ignore_ascii_case("binary")
+    {
+        return Some(ValueType::Bytes);
+    }
+    if s.eq_ignore_ascii_case("json")
+        || s.eq_ignore_ascii_case("object")
+        || s.eq_ignore_ascii_case("array")
+        || s.eq_ignore_ascii_case("struct")
+    {
+        return Some(ValueType::Json);
+    }
+    None
 }
 
 fn coerce_with_hint(raw: &serde_json::Value, hint: Option<ValueType>) -> Value {

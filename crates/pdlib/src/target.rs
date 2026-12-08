@@ -98,16 +98,22 @@ impl TargetSpec {
         }
     }
 
+    /// Canonical key used for matching devices in sim & runtime tables (borrowed, zero-alloc).
+    #[must_use]
+    pub fn canonical_key_str(&self) -> &str {
+        if let Some(ref sel) = self.selector {
+            sel.as_str()
+        } else if let Some(ref ep) = self.endpoint {
+            ep.as_str()
+        } else {
+            self.raw.as_str()
+        }
+    }
+
     /// Canonical key used for matching devices in sim & runtime tables.
     #[must_use]
     pub fn canonical_key(&self) -> String {
-        if let Some(ref sel) = self.selector {
-            sel.clone()
-        } else if let Some(ref ep) = self.endpoint {
-            ep.clone()
-        } else {
-            self.raw.clone()
-        }
+        self.canonical_key_str().to_owned()
     }
 }
 
@@ -191,12 +197,27 @@ pub fn selector_matches(selector: Option<&str>, candidate: &str) -> bool {
     if sel.is_empty() || sel == "*" {
         return true;
     }
-    let sel_l = sel.to_ascii_lowercase();
-    let cand_l = candidate.to_ascii_lowercase();
-    cand_l == sel_l
-        || cand_l.starts_with(&sel_l)
-        || cand_l.ends_with(&sel_l)
-        || cand_l.contains(&sel_l)
+    ascii_contains_ignore_case(candidate.as_bytes(), sel.as_bytes())
+}
+
+#[inline]
+fn ascii_contains_ignore_case(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    let first = needle[0].to_ascii_lowercase();
+    let end = haystack.len() - needle.len();
+    for i in 0..=end {
+        if haystack[i].to_ascii_lowercase() == first
+            && haystack[i..i + needle.len()].eq_ignore_ascii_case(needle)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]

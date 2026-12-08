@@ -25,6 +25,7 @@
 pub mod decode;
 pub mod devices;
 pub mod error;
+mod fast_decode;
 mod orion_worker;
 pub mod runtime;
 pub mod signal;
@@ -435,5 +436,86 @@ mod tests {
         assert!(!algae_seen.has_updated());
         assert_eq!(algae_seen.sequence(), 1);
         assert_eq!(algae_seen.timestamp_ns(), 120);
+    }
+
+    #[test]
+    fn streaming_packet_ingestor_matches_all_topic_schemas() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _sim = use_simulated();
+        let rt = runtime::global();
+        let ep = "orion+tcp://172.31.209.217:9200";
+        let res = "helios-raze-streamtest";
+
+        let reef = Pipeline::new(ep, "reef-loc");
+        let algae = Pipeline::new(ep, "algae-tracker");
+        let imu = Imu::new(ep);
+        let power = Sensor::new(format!("{ep}/lemnos.power"));
+
+        let mut ingestor = decode::PacketIngestor::new();
+
+        // 1. Streaming detections + poses + robot_pose
+        let det_json = br#"{
+            "graph": "reef-loc",
+            "timestamp_ns": 777000,
+            "rate_hz": 120.0,
+            "detections": [
+                {"id": 7, "corners": [[10.0, 20.0], [30.0, 20.0], [30.0, 40.0], [10.0, 40.0]], "decision_margin": 48.2, "hamming": 0}
+            ],
+            "poses": [
+                {"id": 7, "translation": [1.5, -0.2, 0.4], "quat": [1.0, 0.0, 0.0, 0.0], "ambiguity": 0.03}
+            ],
+            "robot_pose": {
+                "valid": true,
+                "translation": [2.25, 4.10, 0.0],
+                "quat": [1.0, 0.0, 0.0, 0.0],
+                "inlier_tags": 1,
+                "inlier_ids": [7]
+            }
+        }"#;
+        ingestor.ingest_detections(ep, res, det_json, 777000, rt);
+        let est = reef.pose().refresh().require().unwrap();
+        assert!((est.pose.x() - 2.25).abs() < 1e-9);
+        assert_eq!(est.tag_ids, vec![7]);
+        let tags = reef.april_tags().refresh().require().unwrap();
+        assert_eq!(tags.len(), 1);
+        assert_eq!(tags[0].id, 7);
+        assert!(tags[0].has_pose);
+        assert!((tags[0].center.x - 20.0).abs() < 1e-9);
+
+        // 2. Streaming `.outputs` trigger + summary per-port independence
+        let ax = algae.output("algae_x");
+        let seen = algae.output("algae_seen");
+        let out1 = br#"{"graph":"algae-tracker","port":"algae_x","type":"f64","value":0.42,"timestamp_ns":100,"ports":{"algae_x":{"type":"f64","value":0.42,"timestamp_ns":100},"algae_seen":{"type":"bool","value":true,"timestamp_ns":90}}}"#;
+        ingestor.ingest_outputs(ep, res, out1, 100, rt);
+        assert_eq!(ax.refresh().require_f64().unwrap(), 0.42);
+        assert!(ax.has_updated());
+        assert!(seen.refresh().require_bool().unwrap());
+        assert!(seen.has_updated());
+
+        let out2 = br#"{"graph":"algae-tracker","port":"algae_x","type":"f64","value":0.75,"timestamp_ns":200,"ports":{"algae_x":{"type":"f64","value":0.75,"timestamp_ns":200},"algae_seen":{"type":"bool","value":true,"timestamp_ns":90}}}"#;
+        ingestor.ingest_outputs(ep, res, out2, 200, rt);
+        assert_eq!(ax.refresh().require_f64().unwrap(), 0.75);
+        assert!(ax.has_updated());
+        assert!(seen.refresh().require_bool().unwrap());
+        assert!(!seen.has_updated());
+
+        // 3. Streaming `.board_fast` IMU + scalars
+        let bf = br#"{"ts_ms":1234,"imu":{"euler":[0.0,0.0,90.0],"accel":[0.0,0.0,9.81],"rate_hz":200.0},"scalars":{"fps":119.5}}"#;
+        ingestor.ingest_board_fast(ep, res, bf, 0, rt);
+        let sample = imu.sample().refresh().require().unwrap();
+        assert!((sample.yaw_rad - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!((sample.rate_hz - 200.0).abs() < 1e-9);
+
+        // 4. Binary Lemnos float field
+        ingestor.ingest_lemnos_field(
+            ep,
+            "lemnos.power",
+            "bus_voltage",
+            decode::FieldType::Float,
+            &12.48_f64.to_le_bytes(),
+            999,
+            rt,
+        );
+        assert!((power.scalar("bus_voltage").refresh().require().unwrap() - 12.48).abs() < 1e-9);
     }
 }

@@ -16,7 +16,7 @@ use crate::types::{
 use crate::value::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -61,6 +61,8 @@ pub struct PipelineState {
     pub custom_poses: RwLock<HashMap<String, Arc<SignalSlot<PoseEstimate>>>>,
     pub custom_tags: RwLock<HashMap<String, Arc<SignalSlot<Vec<TagDetection>>>>>,
     pub params: RwLock<HashMap<String, Value>>,
+    has_custom_poses: AtomicBool,
+    has_custom_tags: AtomicBool,
 }
 
 impl PipelineState {
@@ -75,6 +77,8 @@ impl PipelineState {
             custom_poses: RwLock::new(HashMap::new()),
             custom_tags: RwLock::new(HashMap::new()),
             params: RwLock::new(HashMap::new()),
+            has_custom_poses: AtomicBool::new(false),
+            has_custom_tags: AtomicBool::new(false),
         }
     }
 
@@ -92,6 +96,43 @@ impl PipelineState {
         )
     }
 
+    /// Borrow an existing output slot without creating a new entry or allocating.
+    pub fn with_output_slot<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&SignalSlot<Value>>) -> R,
+    ) -> R {
+        let Ok(guard) = self.outputs.read() else {
+            return f(None);
+        };
+        f(guard.get(port).map(Arc::as_ref))
+    }
+
+    /// True if a caller has explicitly created/subscribed an `output(port)` slot.
+    #[must_use]
+    pub fn has_output_slot(&self, port: &str) -> bool {
+        self.outputs
+            .read()
+            .map(|g| g.contains_key(port))
+            .unwrap_or(false)
+    }
+
+    /// Record a discovered port's type without taking a write lock or allocating if already recorded.
+    pub fn record_port_type(&self, port: &str, vt: ValueType) {
+        if let Ok(pt) = self.port_types.read()
+            && pt.get(port).copied() == Some(vt)
+        {
+            return;
+        }
+        if let Ok(mut pt) = self.port_types.write() {
+            if let Some(existing) = pt.get_mut(port) {
+                *existing = vt;
+            } else {
+                pt.insert(port.to_owned(), vt);
+            }
+        }
+    }
+
     pub fn custom_pose_slot(
         &self,
         port: &str,
@@ -103,11 +144,27 @@ impl PipelineState {
             return Arc::clone(slot);
         }
         let mut guard = self.custom_poses.write().expect("custom_poses lock");
+        self.has_custom_poses.store(true, Ordering::Release);
         Arc::clone(
             guard
                 .entry(port.to_owned())
                 .or_insert_with(|| Arc::new(SignalSlot::new(DEFAULT_HISTORY, stale_timeout))),
         )
+    }
+
+    /// Borrow an existing custom pose slot without creating one or allocating.
+    pub fn with_custom_pose_slot<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&SignalSlot<PoseEstimate>>) -> R,
+    ) -> R {
+        if !self.has_custom_poses.load(Ordering::Acquire) {
+            return f(None);
+        }
+        let Ok(guard) = self.custom_poses.read() else {
+            return f(None);
+        };
+        f(guard.get(port).map(Arc::as_ref))
     }
 
     pub fn custom_tags_slot(
@@ -121,11 +178,51 @@ impl PipelineState {
             return Arc::clone(slot);
         }
         let mut guard = self.custom_tags.write().expect("custom_tags lock");
+        self.has_custom_tags.store(true, Ordering::Release);
         Arc::clone(
             guard
                 .entry(port.to_owned())
                 .or_insert_with(|| Arc::new(SignalSlot::new(DEFAULT_HISTORY, stale_timeout))),
         )
+    }
+
+    /// Borrow an existing custom tags slot without creating one or allocating.
+    pub fn with_custom_tags_slot<R>(
+        &self,
+        port: &str,
+        f: impl FnOnce(Option<&SignalSlot<Vec<TagDetection>>>) -> R,
+    ) -> R {
+        if !self.has_custom_tags.load(Ordering::Acquire) {
+            return f(None);
+        }
+        let Ok(guard) = self.custom_tags.read() else {
+            return f(None);
+        };
+        f(guard.get(port).map(Arc::as_ref))
+    }
+
+    /// Publish a pose estimate by reusing evicted ring-buffer `tag_ids` capacity (zero-alloc steady state).
+    pub fn publish_pose_ref(&self, pose: &PoseEstimate, timestamp_ns: u64) {
+        self.pose.publish_reuse(timestamp_ns, |dst| {
+            dst.pose = pose.pose;
+            dst.timestamp_ns = pose.timestamp_ns;
+            dst.latency_s = pose.latency_s;
+            dst.tag_count = pose.tag_count;
+            dst.avg_tag_dist_m = pose.avg_tag_dist_m;
+            dst.avg_tag_area = pose.avg_tag_area;
+            dst.ambiguity = pose.ambiguity;
+            dst.std_devs = pose.std_devs;
+            dst.tag_ids.clear();
+            dst.tag_ids.extend_from_slice(&pose.tag_ids);
+        });
+    }
+
+    /// Publish tag detections by reusing evicted ring-buffer `Vec<TagDetection>` capacity (zero-alloc steady state).
+    pub fn publish_tags_slice(&self, tags: &[TagDetection], timestamp_ns: u64) {
+        self.tags.publish_reuse(timestamp_ns, |dst| {
+            dst.clear();
+            dst.extend_from_slice(tags);
+        });
     }
 
     pub fn publish_port(
@@ -136,14 +233,8 @@ impl PipelineState {
         mount: Transform3d,
         stale: Duration,
     ) {
-        let update = DecodedPortUpdate {
-            name: port.to_owned(),
-            type_hint: Some(value.value_type()),
-            value,
-            timestamp_ns,
-            is_trigger: true,
-        };
-        self.publish_port_update(&update, mount, stale);
+        let vt = value.value_type();
+        self.publish_port_borrowed(port, &value, Some(vt), timestamp_ns, true, mount, stale);
     }
 
     pub fn publish_port_update(
@@ -152,46 +243,83 @@ impl PipelineState {
         mount: Transform3d,
         stale: Duration,
     ) {
-        let vt = update
-            .type_hint
-            .unwrap_or_else(|| update.value.value_type());
-        if let Ok(mut pt) = self.port_types.write() {
-            pt.insert(update.name.clone(), vt);
-        }
-        let slot = self.output_slot(&update.name, stale);
+        self.publish_port_borrowed(
+            &update.name,
+            &update.value,
+            update.type_hint,
+            update.timestamp_ns,
+            update.is_trigger,
+            mount,
+            stale,
+        );
+    }
 
-        // Preserve strict per-port `sequence()` / `has_updated()` independence when processing
-        // summary entries from `<resource>.outputs`'s `"ports"` map.
-        let should_publish = if update.is_trigger {
-            true
-        } else {
-            match slot.latest() {
-                None => true,
-                Some(prev) => {
-                    (update.timestamp_ns > 0 && update.timestamp_ns > prev.timestamp_ns)
-                        || prev.value != update.value
+    /// Zero-alloc fast path for publishing a port update using a borrowed port name and value.
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_port_borrowed(
+        &self,
+        name: &str,
+        value: &Value,
+        type_hint: Option<ValueType>,
+        timestamp_ns: u64,
+        is_trigger: bool,
+        mount: Transform3d,
+        stale: Duration,
+    ) {
+        let vt = type_hint.unwrap_or_else(|| value.value_type());
+        self.record_port_type(name, vt);
+
+        // Fast path: slot already exists in outputs map (no Arc clone, no write lock, no String alloc).
+        let published = {
+            let guard = self.outputs.read().ok();
+            if let Some(ref g) = guard
+                && let Some(slot) = g.get(name)
+            {
+                let should_publish = if is_trigger {
+                    true
+                } else {
+                    slot.with_latest(|prev, _| match prev {
+                        None => true,
+                        Some(p) => {
+                            (timestamp_ns > 0 && timestamp_ns > p.timestamp_ns) || &p.value != value
+                        }
+                    })
+                };
+                if !should_publish {
+                    return;
                 }
+                slot.publish(value.clone(), timestamp_ns);
+                true
+            } else {
+                false
             }
         };
-        if !should_publish {
+
+        if !published {
+            let slot = self.output_slot(name, stale);
+            slot.publish(value.clone(), timestamp_ns);
+        }
+
+        // Only serialize to serde_json::Value if a caller actually bound pose_on/april_tags_on.
+        let need_poses = self.has_custom_poses.load(Ordering::Acquire);
+        let need_tags = self.has_custom_tags.load(Ordering::Acquire);
+        if !need_poses && !need_tags {
             return;
         }
-
-        slot.publish(update.value.clone(), update.timestamp_ns);
-
-        // Update any typed pose_on(port) / april_tags_on(port) bindings.
-        let json = update.value.as_json();
-        if let Ok(poses) = self.custom_poses.read()
-            && let Some(pslot) = poses.get(&update.name)
-            && let Some(est) = parse_pose_estimate_value(&json, update.timestamp_ns)
+        let json = value.as_json();
+        if need_poses
+            && let Ok(poses) = self.custom_poses.read()
+            && let Some(pslot) = poses.get(name)
+            && let Some(est) = parse_pose_estimate_value(&json, timestamp_ns)
         {
-            pslot.publish(est, update.timestamp_ns);
+            pslot.publish(est, timestamp_ns);
         }
-        if let Ok(tags) = self.custom_tags.read()
-            && let Some(tslot) = tags.get(&update.name)
+        if need_tags
+            && let Ok(tags) = self.custom_tags.read()
+            && let Some(tslot) = tags.get(name)
             && let Some(det) = parse_tags_value(&json, mount)
         {
-            tslot.publish(det, update.timestamp_ns);
+            tslot.publish(det, timestamp_ns);
         }
     }
 
@@ -241,8 +369,8 @@ pub struct ImuState {
     pub accel: Arc<SignalSlot<Vec3>>,
     pub gyro: Arc<SignalSlot<Vec3>>,
     pub mag: Arc<SignalSlot<Vec3>>,
-    pub yaw_offset_rad: RwLock<f64>,
-    pub raw_yaw_rad: RwLock<f64>,
+    yaw_offset_bits: AtomicU64,
+    raw_yaw_bits: AtomicU64,
     pub latest_partial: RwLock<ImuSample>,
 }
 
@@ -255,37 +383,33 @@ impl ImuState {
             accel: Arc::new(SignalSlot::new(DEFAULT_HISTORY, stale_timeout)),
             gyro: Arc::new(SignalSlot::new(DEFAULT_HISTORY, stale_timeout)),
             mag: Arc::new(SignalSlot::new(DEFAULT_HISTORY, stale_timeout)),
-            yaw_offset_rad: RwLock::new(0.0),
-            raw_yaw_rad: RwLock::new(0.0),
+            yaw_offset_bits: AtomicU64::new(0.0_f64.to_bits()),
+            raw_yaw_bits: AtomicU64::new(0.0_f64.to_bits()),
             latest_partial: RwLock::new(ImuSample::default()),
         }
     }
 
     pub fn publish_sample(&self, mut s: ImuSample, timestamp_ns: u64) {
-        if let Ok(mut raw) = self.raw_yaw_rad.write() {
-            *raw = s.yaw_rad;
-        }
-        let offset = self.yaw_offset_rad.read().map(|g| *g).unwrap_or(0.0);
+        self.raw_yaw_bits
+            .store(s.yaw_rad.to_bits(), Ordering::Relaxed);
+        let offset = f64::from_bits(self.yaw_offset_bits.load(Ordering::Relaxed));
         if offset.abs() > 1e-12 {
             s.yaw_rad -= offset;
             let q_off = Quaternion::from_rpy(0.0, 0.0, -offset);
             s.orientation = (q_off * s.orientation).normalized();
         }
-        if let Ok(mut partial) = self.latest_partial.write() {
-            *partial = s;
-        }
-        self.sample.publish(s, timestamp_ns);
-        self.orientation.publish(s.orientation, timestamp_ns);
-        self.accel.publish(s.accel_mps2, timestamp_ns);
-        self.gyro.publish(s.gyro_radps, timestamp_ns);
-        self.mag.publish(s.mag_ut, timestamp_ns);
+        let now = crate::signal::monotonic_now_ns();
+        self.sample.publish_at(s, timestamp_ns, now);
+        self.orientation
+            .publish_at(s.orientation, timestamp_ns, now);
+        self.accel.publish_at(s.accel_mps2, timestamp_ns, now);
+        self.gyro.publish_at(s.gyro_radps, timestamp_ns, now);
+        self.mag.publish_at(s.mag_ut, timestamp_ns, now);
     }
 
     pub fn zero_yaw(&self) {
-        let raw = self.raw_yaw_rad.read().map(|g| *g).unwrap_or(0.0);
-        if let Ok(mut off) = self.yaw_offset_rad.write() {
-            *off = raw;
-        }
+        let raw = self.raw_yaw_bits.load(Ordering::Relaxed);
+        self.yaw_offset_bits.store(raw, Ordering::Relaxed);
     }
 
     pub fn set_connected(&self, connected: bool) {
@@ -345,6 +469,18 @@ impl SensorState {
         )
     }
 
+    /// Borrow an existing scalar slot without cloning `Arc` or allocating.
+    pub fn with_scalar_slot<R>(
+        &self,
+        field: &str,
+        f: impl FnOnce(Option<&SignalSlot<f64>>) -> R,
+    ) -> R {
+        let Ok(g) = self.scalars.read() else {
+            return f(None);
+        };
+        f(g.get(field).map(Arc::as_ref))
+    }
+
     pub fn value_slot(&self, field: &str, stale: Duration) -> Arc<SignalSlot<Value>> {
         if let Ok(g) = self.values.read()
             && let Some(s) = g.get(field)
@@ -358,11 +494,60 @@ impl SensorState {
         )
     }
 
-    pub fn publish_value(&self, field: &str, val: Value, timestamp_ns: u64, stale: Duration) {
-        if let Some(f) = val.as_f64() {
-            self.scalar_slot(field, stale).publish(f, timestamp_ns);
+    /// Zero-alloc fast path for publishing a numeric scalar sample.
+    pub fn publish_f64(&self, field: &str, f: f64, timestamp_ns: u64, stale: Duration) {
+        let now = crate::signal::monotonic_now_ns();
+        let mut hit_scalar = false;
+        if let Ok(g) = self.scalars.read()
+            && let Some(s) = g.get(field)
+        {
+            s.publish_at(f, timestamp_ns, now);
+            hit_scalar = true;
         }
-        self.value_slot(field, stale).publish(val, timestamp_ns);
+        if !hit_scalar {
+            self.scalar_slot(field, stale)
+                .publish_at(f, timestamp_ns, now);
+        }
+        let mut hit_val = false;
+        if let Ok(g) = self.values.read()
+            && let Some(s) = g.get(field)
+        {
+            s.publish_at(Value::Float(f), timestamp_ns, now);
+            hit_val = true;
+        }
+        if !hit_val {
+            self.value_slot(field, stale)
+                .publish_at(Value::Float(f), timestamp_ns, now);
+        }
+    }
+
+    pub fn publish_value(&self, field: &str, val: Value, timestamp_ns: u64, stale: Duration) {
+        if let Value::Float(f) = val {
+            self.publish_f64(field, f, timestamp_ns, stale);
+            return;
+        }
+        if let Some(f) = val.as_f64() {
+            let mut hit = false;
+            if let Ok(g) = self.scalars.read()
+                && let Some(s) = g.get(field)
+            {
+                s.publish(f, timestamp_ns);
+                hit = true;
+            }
+            if !hit {
+                self.scalar_slot(field, stale).publish(f, timestamp_ns);
+            }
+        }
+        let mut hit_val = false;
+        if let Ok(g) = self.values.read()
+            && let Some(s) = g.get(field)
+        {
+            s.publish(val.clone(), timestamp_ns);
+            hit_val = true;
+        }
+        if !hit_val {
+            self.value_slot(field, stale).publish(val, timestamp_ns);
+        }
     }
 
     pub fn fields(&self) -> Vec<String> {
@@ -393,13 +578,19 @@ impl SensorState {
 /// Process-global lazy runtime coordinating live Orion sessions and simulation state.
 pub struct Runtime {
     pub config: RwLock<Config>,
+    stale_timeout_ns: AtomicU64,
+    default_endpoint: RwLock<String>,
     pub simulated: AtomicBool,
     pub endpoints: RwLock<HashMap<String, Arc<EndpointHandle>>>,
     pub pipelines: RwLock<HashMap<(String, String), Arc<PipelineState>>>,
+    pipelines_snap: RwLock<Arc<[Arc<PipelineState>]>>,
     pub imus: RwLock<HashMap<String, Arc<ImuState>>>,
+    imus_snap: RwLock<Arc<[Arc<ImuState>]>>,
     pub leds: RwLock<HashMap<String, Arc<LedState>>>,
     pub sensors: RwLock<HashMap<String, Arc<SensorState>>>,
+    sensors_snap: RwLock<Arc<[Arc<SensorState>]>>,
     pub mounts: RwLock<HashMap<String, Transform3d>>,
+    has_mounts: AtomicBool,
     pub active_pipelines: RwLock<HashMap<String, String>>,
     pub sim_connected: RwLock<HashMap<String, bool>>,
     pub discovered: RwLock<HashMap<String, Vec<DeviceInfo>>>,
@@ -407,19 +598,46 @@ pub struct Runtime {
 
 static GLOBAL_RUNTIME: OnceLock<Arc<Runtime>> = OnceLock::new();
 
+fn compute_default_endpoint(cfg: &Config) -> String {
+    if let Some(ref addr) = cfg.default_address {
+        let parsed = TargetSpec::parse(addr);
+        if let Some(ep) = parsed.endpoint {
+            return ep;
+        }
+    }
+    if let Ok(env_addr) = std::env::var("PDLIB_ADDRESS")
+        && !env_addr.trim().is_empty()
+    {
+        let parsed = TargetSpec::parse(&env_addr);
+        if let Some(ep) = parsed.endpoint {
+            return ep;
+        }
+    }
+    format!("unix:{DEFAULT_LOCAL_SOCKET}")
+}
+
 /// Access the lazy process-global runtime (starts automatically, zero ceremony).
 #[must_use]
 pub fn global() -> &'static Arc<Runtime> {
     GLOBAL_RUNTIME.get_or_init(|| {
+        let cfg = Config::default();
+        let stale_ns = u64::try_from(cfg.stale_timeout.as_nanos()).unwrap_or(u64::MAX);
+        let default_ep = compute_default_endpoint(&cfg);
         Arc::new(Runtime {
-            config: RwLock::new(Config::default()),
+            config: RwLock::new(cfg),
+            stale_timeout_ns: AtomicU64::new(stale_ns),
+            default_endpoint: RwLock::new(default_ep),
             simulated: AtomicBool::new(false),
             endpoints: RwLock::new(HashMap::new()),
             pipelines: RwLock::new(HashMap::new()),
+            pipelines_snap: RwLock::new(Arc::from([])),
             imus: RwLock::new(HashMap::new()),
+            imus_snap: RwLock::new(Arc::from([])),
             leds: RwLock::new(HashMap::new()),
             sensors: RwLock::new(HashMap::new()),
+            sensors_snap: RwLock::new(Arc::from([])),
             mounts: RwLock::new(HashMap::new()),
+            has_mounts: AtomicBool::new(false),
             active_pipelines: RwLock::new(HashMap::new()),
             sim_connected: RwLock::new(HashMap::new()),
             discovered: RwLock::new(HashMap::new()),
@@ -429,7 +647,14 @@ pub fn global() -> &'static Arc<Runtime> {
 
 /// Apply optional runtime configuration.
 pub fn configure(cfg: Config) {
-    if let Ok(mut guard) = global().config.write() {
+    let rt = global();
+    let stale_ns = u64::try_from(cfg.stale_timeout.as_nanos()).unwrap_or(u64::MAX);
+    let default_ep = compute_default_endpoint(&cfg);
+    rt.stale_timeout_ns.store(stale_ns, Ordering::Release);
+    if let Ok(mut ep) = rt.default_endpoint.write() {
+        *ep = default_ep;
+    }
+    if let Ok(mut guard) = rt.config.write() {
         *guard = cfg;
     }
 }
@@ -459,12 +684,44 @@ pub fn discovered_devices() -> Vec<DeviceInfo> {
 }
 
 impl Runtime {
+    /// Reset all simulated tables and copy-on-write routing snapshots.
+    pub fn clear_simulated_state(&self) {
+        if let Ok(mut g) = self.pipelines.write() {
+            g.clear();
+        }
+        if let Ok(mut s) = self.pipelines_snap.write() {
+            *s = Arc::from([]);
+        }
+        if let Ok(mut g) = self.imus.write() {
+            g.clear();
+        }
+        if let Ok(mut s) = self.imus_snap.write() {
+            *s = Arc::from([]);
+        }
+        if let Ok(mut g) = self.leds.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.sensors.write() {
+            g.clear();
+        }
+        if let Ok(mut s) = self.sensors_snap.write() {
+            *s = Arc::from([]);
+        }
+        if let Ok(mut g) = self.mounts.write() {
+            g.clear();
+        }
+        self.has_mounts.store(false, Ordering::Release);
+        if let Ok(mut g) = self.active_pipelines.write() {
+            g.clear();
+        }
+        if let Ok(mut g) = self.sim_connected.write() {
+            g.clear();
+        }
+    }
+
     #[must_use]
     pub fn stale_timeout(&self) -> Duration {
-        self.config
-            .read()
-            .map(|c| c.stale_timeout)
-            .unwrap_or(DEFAULT_STALE_TIMEOUT)
+        Duration::from_nanos(self.stale_timeout_ns.load(Ordering::Relaxed))
     }
 
     /// Resolve the Orion endpoint URI for a parsed target.
@@ -473,23 +730,22 @@ impl Runtime {
         if let Some(ref ep) = spec.endpoint {
             return ep.clone();
         }
-        if let Ok(cfg) = self.config.read()
-            && let Some(ref addr) = cfg.default_address
-        {
-            let parsed = TargetSpec::parse(addr);
-            if let Some(ep) = parsed.endpoint {
-                return ep;
-            }
+        self.default_endpoint
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| format!("unix:{DEFAULT_LOCAL_SOCKET}"))
+    }
+
+    /// Zero-alloc check whether `spec`'s endpoint matches `endpoint`.
+    #[inline]
+    fn endpoint_matches(&self, spec: &TargetSpec, endpoint: &str) -> bool {
+        if let Some(ref ep) = spec.endpoint {
+            return ep.as_str() == endpoint;
         }
-        if let Ok(env_addr) = std::env::var("PDLIB_ADDRESS")
-            && !env_addr.trim().is_empty()
-        {
-            let parsed = TargetSpec::parse(&env_addr);
-            if let Some(ep) = parsed.endpoint {
-                return ep;
-            }
-        }
-        format!("unix:{DEFAULT_LOCAL_SOCKET}")
+        self.default_endpoint
+            .read()
+            .map(|g| g.as_str() == endpoint)
+            .unwrap_or(false)
     }
 
     /// Ensure the pooled background Orion worker thread for `spec`'s endpoint is running
@@ -519,13 +775,19 @@ impl Runtime {
         let key = (spec.canonical_key(), pipeline_name.to_owned());
         let state = {
             let mut g = self.pipelines.write().expect("pipelines lock");
-            Arc::clone(g.entry(key).or_insert_with(|| {
+            let mut inserted = false;
+            let st = Arc::clone(g.entry(key).or_insert_with(|| {
+                inserted = true;
                 Arc::new(PipelineState::new(
                     spec.clone(),
                     pipeline_name.to_owned(),
                     self.stale_timeout(),
                 ))
-            }))
+            }));
+            if inserted && let Ok(mut snap) = self.pipelines_snap.write() {
+                *snap = g.values().cloned().collect::<Vec<_>>().into();
+            }
+            st
         };
         let _ = self.ensure_endpoint(spec);
         state
@@ -535,10 +797,15 @@ impl Runtime {
         let key = spec.canonical_key();
         let state = {
             let mut g = self.imus.write().expect("imus lock");
-            Arc::clone(
-                g.entry(key)
-                    .or_insert_with(|| Arc::new(ImuState::new(spec.clone(), self.stale_timeout()))),
-            )
+            let mut inserted = false;
+            let st = Arc::clone(g.entry(key).or_insert_with(|| {
+                inserted = true;
+                Arc::new(ImuState::new(spec.clone(), self.stale_timeout()))
+            }));
+            if inserted && let Ok(mut snap) = self.imus_snap.write() {
+                *snap = g.values().cloned().collect::<Vec<_>>().into();
+            }
+            st
         };
         if let Some(ep) = self.ensure_endpoint(spec) {
             ep.request_lemnos_device("lemnos.imu");
@@ -565,10 +832,15 @@ impl Runtime {
         let key = spec.canonical_key();
         let state = {
             let mut g = self.sensors.write().expect("sensors lock");
-            Arc::clone(
-                g.entry(key)
-                    .or_insert_with(|| Arc::new(SensorState::new(spec.clone()))),
-            )
+            let mut inserted = false;
+            let st = Arc::clone(g.entry(key).or_insert_with(|| {
+                inserted = true;
+                Arc::new(SensorState::new(spec.clone()))
+            }));
+            if inserted && let Ok(mut snap) = self.sensors_snap.write() {
+                *snap = g.values().cloned().collect::<Vec<_>>().into();
+            }
+            st
         };
         if let Some(ep) = self.ensure_endpoint(spec)
             && let Some(ref sel) = spec.selector
@@ -580,6 +852,9 @@ impl Runtime {
 
     #[must_use]
     pub fn mount_for(&self, key: &str) -> Transform3d {
+        if !self.has_mounts.load(Ordering::Acquire) {
+            return Transform3d::identity();
+        }
         self.mounts
             .read()
             .ok()
@@ -590,6 +865,7 @@ impl Runtime {
     pub fn set_local_mount(&self, key: &str, mount: Transform3d) {
         if let Ok(mut g) = self.mounts.write() {
             g.insert(key.to_owned(), mount);
+            self.has_mounts.store(true, Ordering::Release);
         }
     }
 
@@ -639,6 +915,68 @@ impl Runtime {
         ep.execute(action, timeout)
     }
 
+    fn record_active_pipeline(&self, endpoint: &str, resource_name: &str, graph: &str) {
+        let already_matches = self.active_pipelines.read().is_ok_and(|ap| {
+            ap.get(resource_name).map(String::as_str) == Some(graph)
+                && ap.get(endpoint).map(String::as_str) == Some(graph)
+        });
+        if already_matches {
+            return;
+        }
+        if let Ok(mut ap) = self.active_pipelines.write() {
+            if ap.get(resource_name).map(String::as_str) != Some(graph) {
+                ap.insert(resource_name.to_owned(), graph.to_owned());
+            }
+            if ap.get(endpoint).map(String::as_str) != Some(graph) {
+                ap.insert(endpoint.to_owned(), graph.to_owned());
+            }
+        }
+    }
+
+    /// Zero-alloc pipeline routing helper taking borrowed slices and a callback for custom ports.
+    #[allow(clippy::too_many_arguments)]
+    pub fn route_pipeline_borrowed(
+        &self,
+        endpoint: &str,
+        resource_name: &str,
+        graph: Option<&str>,
+        timestamp_ns: u64,
+        robot_pose: Option<&PoseEstimate>,
+        has_detections: bool,
+        tags: &[TagDetection],
+        mut emit_ports: impl FnMut(&PipelineState, Transform3d, Duration),
+    ) {
+        let stale = self.stale_timeout();
+        if let Some(g) = graph {
+            self.record_active_pipeline(endpoint, resource_name, g);
+        }
+
+        let snap = match self.pipelines_snap.read() {
+            Ok(g) => Arc::clone(&*g),
+            Err(_) => return,
+        };
+
+        for state in snap.iter() {
+            if !self.target_matches(&state.target, endpoint, resource_name) {
+                continue;
+            }
+            if !state.pipeline_name.is_empty() {
+                match graph {
+                    Some(g) if g.eq_ignore_ascii_case(&state.pipeline_name) => {}
+                    _ => continue,
+                }
+            }
+            let mount = self.mount_for(state.target.canonical_key_str());
+            if let Some(pose) = robot_pose {
+                state.publish_pose_ref(pose, timestamp_ns);
+            }
+            if has_detections {
+                state.publish_tags_slice(tags, timestamp_ns);
+            }
+            emit_ports(state, mount, stale);
+        }
+    }
+
     /// Route a decoded pipeline frame from `(endpoint, resource_name)` to all matching pipelines.
     pub fn route_pipeline_frame(
         &self,
@@ -646,75 +984,99 @@ impl Runtime {
         resource_name: &str,
         frame: &DecodedPipelineFrame,
     ) {
+        self.route_pipeline_borrowed(
+            endpoint,
+            resource_name,
+            frame.graph.as_deref(),
+            frame.timestamp_ns,
+            frame.robot_pose.as_ref(),
+            frame.has_detections,
+            &frame.tags,
+            |state, mount, stale| {
+                for update in &frame.ports {
+                    state.publish_port_update(update, mount, stale);
+                }
+            },
+        );
+    }
+
+    /// Zero-alloc routing helper for `<resource>.board_fast` IMU and scalar updates.
+    pub fn route_board_fast_borrowed<'a>(
+        &self,
+        endpoint: &str,
+        resource_name: &str,
+        timestamp_ns: u64,
+        imu_sample: Option<ImuSample>,
+        scalars: impl Iterator<Item = (&'a str, f64)> + Clone,
+        has_scalars: bool,
+    ) {
         let stale = self.stale_timeout();
-        if let Some(ref graph) = frame.graph
-            && let Ok(mut ap) = self.active_pipelines.write()
+        if let Some(sample) = imu_sample
+            && let Ok(snap) = self.imus_snap.read().map(|g| Arc::clone(&*g))
         {
-            ap.insert(resource_name.to_owned(), graph.clone());
-            ap.insert(endpoint.to_owned(), graph.clone());
-        }
-
-        let states: Vec<Arc<PipelineState>> = self
-            .pipelines
-            .read()
-            .map(|g| g.values().cloned().collect())
-            .unwrap_or_default();
-
-        for state in states {
-            if !self.target_matches(&state.target, endpoint, resource_name) {
-                continue;
-            }
-            if !state.pipeline_name.is_empty() {
-                match frame.graph.as_deref() {
-                    Some(g) if g.eq_ignore_ascii_case(&state.pipeline_name) => {}
-                    _ => continue,
+            for imu in snap.iter() {
+                if self.target_matches(&imu.target, endpoint, resource_name) {
+                    imu.publish_sample(sample, timestamp_ns);
                 }
             }
-            let mount = self.mount_for(&state.target.canonical_key());
-            if let Some(ref pose) = frame.robot_pose {
-                state.pose.publish(pose.clone(), frame.timestamp_ns);
-            }
-            if frame.has_detections {
-                state.tags.publish(frame.tags.clone(), frame.timestamp_ns);
-            }
-            for update in &frame.ports {
-                state.publish_port_update(update, mount, stale);
+        }
+        if has_scalars && let Ok(snap) = self.sensors_snap.read().map(|g| Arc::clone(&*g)) {
+            for sensor in snap.iter() {
+                if self.target_matches(&sensor.target, endpoint, resource_name) {
+                    for (k, v) in scalars.clone() {
+                        sensor.publish_f64(k, v, timestamp_ns, stale);
+                    }
+                }
             }
         }
     }
 
     /// Route a decoded `<resource>.board_fast` message to matching IMUs, sensors, and pipelines.
     pub fn route_board_fast(&self, endpoint: &str, resource_name: &str, fast: &DecodedBoardFast) {
-        let stale = self.stale_timeout();
-        if let Some(imu_sample) = fast.imu {
-            let imus: Vec<Arc<ImuState>> = self
-                .imus
-                .read()
-                .map(|g| g.values().cloned().collect())
-                .unwrap_or_default();
-            for imu in imus {
-                if self.target_matches(&imu.target, endpoint, resource_name) {
-                    imu.publish_sample(imu_sample, fast.timestamp_ns);
-                }
-            }
+        self.route_board_fast_borrowed(
+            endpoint,
+            resource_name,
+            fast.timestamp_ns,
+            fast.imu,
+            fast.scalars.iter().map(|(k, v)| (k.as_str(), *v)),
+            !fast.scalars.is_empty(),
+        );
+        if let Some(ref pipe) = fast.pipeline {
+            self.route_pipeline_frame(endpoint, resource_name, pipe);
         }
-        if !fast.scalars.is_empty() {
-            let sensors: Vec<Arc<SensorState>> = self
-                .sensors
-                .read()
-                .map(|g| g.values().cloned().collect())
-                .unwrap_or_default();
-            for sensor in sensors {
+    }
+
+    /// Zero-alloc fast path for routing a binary `FieldType::Float` Lemnos sample.
+    pub fn route_lemnos_f64(
+        &self,
+        endpoint: &str,
+        resource_name: &str,
+        field_name: &str,
+        f: f64,
+        timestamp_ns: u64,
+    ) {
+        let stale = self.stale_timeout();
+        if let Ok(snap) = self.sensors_snap.read().map(|g| Arc::clone(&*g)) {
+            let mut stack_buf = [0_u8; 160];
+            let mut qual_len = None;
+            for sensor in snap.iter() {
                 if self.target_matches(&sensor.target, endpoint, resource_name) {
-                    for (k, v) in &fast.scalars {
-                        sensor.publish_value(k, Value::Float(*v), fast.timestamp_ns, stale);
+                    sensor.publish_f64(field_name, f, timestamp_ns, stale);
+                    if let Some(q) = format_qualified_stack(
+                        resource_name,
+                        field_name,
+                        &mut stack_buf,
+                        &mut qual_len,
+                    ) {
+                        sensor.publish_f64(q, f, timestamp_ns, stale);
+                    } else {
+                        let qualified = format!("{resource_name}:{field_name}");
+                        sensor.publish_f64(&qualified, f, timestamp_ns, stale);
                     }
                 }
             }
         }
-        if let Some(ref pipe) = fast.pipeline {
-            self.route_pipeline_frame(endpoint, resource_name, pipe);
-        }
+        self.route_lemnos_imu_f64(endpoint, resource_name, field_name, f, timestamp_ns);
     }
 
     /// Route a decoded Lemnos device field update (`lemnos.<dev>.values`).
@@ -726,145 +1088,164 @@ impl Runtime {
         val: Value,
         timestamp_ns: u64,
     ) {
+        if let Value::Float(f) = val {
+            self.route_lemnos_f64(endpoint, resource_name, field_name, f, timestamp_ns);
+            return;
+        }
         let stale = self.stale_timeout();
-        // Generic Sensor routing
-        let sensors: Vec<Arc<SensorState>> = self
-            .sensors
-            .read()
-            .map(|g| g.values().cloned().collect())
-            .unwrap_or_default();
-        for sensor in sensors {
-            if self.target_matches(&sensor.target, endpoint, resource_name) {
-                sensor.publish_value(field_name, val.clone(), timestamp_ns, stale);
-                // Also expose `<resource>:<field>` form for multi-device queries
-                let qualified = format!("{resource_name}:{field_name}");
-                sensor.publish_value(&qualified, val.clone(), timestamp_ns, stale);
+        if let Ok(snap) = self.sensors_snap.read().map(|g| Arc::clone(&*g)) {
+            let mut stack_buf = [0_u8; 160];
+            let mut qual_len = None;
+            for sensor in snap.iter() {
+                if self.target_matches(&sensor.target, endpoint, resource_name) {
+                    sensor.publish_value(field_name, val.clone(), timestamp_ns, stale);
+                    if let Some(q) = format_qualified_stack(
+                        resource_name,
+                        field_name,
+                        &mut stack_buf,
+                        &mut qual_len,
+                    ) {
+                        sensor.publish_value(q, val.clone(), timestamp_ns, stale);
+                    } else {
+                        let qualified = format!("{resource_name}:{field_name}");
+                        sensor.publish_value(&qualified, val.clone(), timestamp_ns, stale);
+                    }
+                }
             }
         }
+        if let Some(f) = val.as_f64() {
+            self.route_lemnos_imu_f64(endpoint, resource_name, field_name, f, timestamp_ns);
+        }
+    }
 
-        // IMU fusion from lemnos.imu / lemnos.orientation / lemnos.magnetometer
-        if matches!(
+    fn route_lemnos_imu_f64(
+        &self,
+        endpoint: &str,
+        resource_name: &str,
+        field_name: &str,
+        f: f64,
+        timestamp_ns: u64,
+    ) {
+        if !matches!(
             resource_name,
             "lemnos.imu" | "lemnos.orientation" | "lemnos.magnetometer"
-        ) && let Some(f) = val.as_f64()
-        {
-            let imus: Vec<Arc<ImuState>> = self
-                .imus
-                .read()
-                .map(|g| g.values().cloned().collect())
-                .unwrap_or_default();
-            for imu in imus {
-                let matches_ep = self.resolve_endpoint(&imu.target) == endpoint;
-                if !matches_ep {
+        ) {
+            return;
+        }
+        let Ok(snap) = self.imus_snap.read().map(|g| Arc::clone(&*g)) else {
+            return;
+        };
+        for imu in snap.iter() {
+            if !self.endpoint_matches(&imu.target, endpoint) {
+                continue;
+            }
+            let mut updated = false;
+            let sample_copy = {
+                let Ok(mut partial) = imu.latest_partial.write() else {
                     continue;
-                }
-                let mut updated = false;
-                let sample_copy = {
-                    let Ok(mut partial) = imu.latest_partial.write() else {
-                        continue;
-                    };
-                    match (resource_name, field_name) {
-                        ("lemnos.imu", "acceleration.x") => {
-                            partial.accel_mps2.x = f;
-                            updated = true;
-                        }
-                        ("lemnos.imu", "acceleration.y") => {
-                            partial.accel_mps2.y = f;
-                            updated = true;
-                        }
-                        ("lemnos.imu", "acceleration.z") => {
-                            partial.accel_mps2.z = f;
-                            updated = true;
-                        }
-                        ("lemnos.imu", "angular_rate.x") => {
-                            partial.gyro_radps.x = f;
-                            updated = true;
-                        }
-                        ("lemnos.imu", "angular_rate.y") => {
-                            partial.gyro_radps.y = f;
-                            updated = true;
-                        }
-                        ("lemnos.imu", "angular_rate.z") => {
-                            partial.gyro_radps.z = f;
-                            updated = true;
-                        }
-                        ("lemnos.orientation", "roll") => {
-                            partial.roll_rad = f;
-                            partial.orientation = Quaternion::from_rpy(
-                                partial.roll_rad,
-                                partial.pitch_rad,
-                                partial.yaw_rad,
-                            );
-                            updated = true;
-                        }
-                        ("lemnos.orientation", "pitch") => {
-                            partial.pitch_rad = f;
-                            partial.orientation = Quaternion::from_rpy(
-                                partial.roll_rad,
-                                partial.pitch_rad,
-                                partial.yaw_rad,
-                            );
-                            updated = true;
-                        }
-                        ("lemnos.orientation", "yaw") => {
-                            partial.yaw_rad = f;
-                            partial.orientation = Quaternion::from_rpy(
-                                partial.roll_rad,
-                                partial.pitch_rad,
-                                partial.yaw_rad,
-                            );
-                            updated = true;
-                        }
-                        ("lemnos.magnetometer", "magnetic_field.x") => {
-                            partial.mag_ut.x = f * 1e6;
-                            updated = true;
-                        }
-                        ("lemnos.magnetometer", "magnetic_field.y") => {
-                            partial.mag_ut.y = f * 1e6;
-                            updated = true;
-                        }
-                        ("lemnos.magnetometer", "magnetic_field.z") => {
-                            partial.mag_ut.z = f * 1e6;
-                            updated = true;
-                        }
-                        _ => {}
-                    }
-                    *partial
                 };
-                if updated {
-                    imu.publish_sample(sample_copy, timestamp_ns);
+                match (resource_name, field_name) {
+                    ("lemnos.imu", "acceleration.x") => {
+                        partial.accel_mps2.x = f;
+                        updated = true;
+                    }
+                    ("lemnos.imu", "acceleration.y") => {
+                        partial.accel_mps2.y = f;
+                        updated = true;
+                    }
+                    ("lemnos.imu", "acceleration.z") => {
+                        partial.accel_mps2.z = f;
+                        updated = true;
+                    }
+                    ("lemnos.imu", "angular_rate.x") => {
+                        partial.gyro_radps.x = f;
+                        updated = true;
+                    }
+                    ("lemnos.imu", "angular_rate.y") => {
+                        partial.gyro_radps.y = f;
+                        updated = true;
+                    }
+                    ("lemnos.imu", "angular_rate.z") => {
+                        partial.gyro_radps.z = f;
+                        updated = true;
+                    }
+                    ("lemnos.orientation", "roll") => {
+                        partial.roll_rad = f;
+                        partial.orientation = Quaternion::from_rpy(
+                            partial.roll_rad,
+                            partial.pitch_rad,
+                            partial.yaw_rad,
+                        );
+                        updated = true;
+                    }
+                    ("lemnos.orientation", "pitch") => {
+                        partial.pitch_rad = f;
+                        partial.orientation = Quaternion::from_rpy(
+                            partial.roll_rad,
+                            partial.pitch_rad,
+                            partial.yaw_rad,
+                        );
+                        updated = true;
+                    }
+                    ("lemnos.orientation", "yaw") => {
+                        partial.yaw_rad = f;
+                        partial.orientation = Quaternion::from_rpy(
+                            partial.roll_rad,
+                            partial.pitch_rad,
+                            partial.yaw_rad,
+                        );
+                        updated = true;
+                    }
+                    ("lemnos.magnetometer", "magnetic_field.x") => {
+                        partial.mag_ut.x = f * 1e6;
+                        updated = true;
+                    }
+                    ("lemnos.magnetometer", "magnetic_field.y") => {
+                        partial.mag_ut.y = f * 1e6;
+                        updated = true;
+                    }
+                    ("lemnos.magnetometer", "magnetic_field.z") => {
+                        partial.mag_ut.z = f * 1e6;
+                        updated = true;
+                    }
+                    _ => {}
                 }
+                *partial
+            };
+            if updated {
+                imu.publish_sample(sample_copy, timestamp_ns);
             }
         }
     }
 
     /// Update connection state for all slots associated with `endpoint`.
     pub fn set_endpoint_connected(&self, endpoint: &str, connected: bool) {
-        if let Ok(g) = self.pipelines.read() {
-            for p in g.values() {
-                if self.resolve_endpoint(&p.target) == endpoint {
+        if let Ok(g) = self.pipelines_snap.read().map(|s| Arc::clone(&*s)) {
+            for p in g.iter() {
+                if self.endpoint_matches(&p.target, endpoint) {
                     p.set_connected(connected);
                 }
             }
         }
-        if let Ok(g) = self.imus.read() {
-            for i in g.values() {
-                if self.resolve_endpoint(&i.target) == endpoint {
+        if let Ok(g) = self.imus_snap.read().map(|s| Arc::clone(&*s)) {
+            for i in g.iter() {
+                if self.endpoint_matches(&i.target, endpoint) {
                     i.set_connected(connected);
                 }
             }
         }
-        if let Ok(g) = self.sensors.read() {
-            for s in g.values() {
-                if self.resolve_endpoint(&s.target) == endpoint {
+        if let Ok(g) = self.sensors_snap.read().map(|s| Arc::clone(&*s)) {
+            for s in g.iter() {
+                if self.endpoint_matches(&s.target, endpoint) {
                     s.set_connected(connected);
                 }
             }
         }
     }
 
+    #[inline]
     fn target_matches(&self, target: &TargetSpec, endpoint: &str, resource_name: &str) -> bool {
-        if self.resolve_endpoint(target) != endpoint {
+        if !self.endpoint_matches(target, endpoint) {
             return false;
         }
         selector_matches(target.selector.as_deref(), resource_name)
@@ -884,4 +1265,29 @@ impl Runtime {
             slot,
         )
     }
+}
+
+#[inline]
+fn format_qualified_stack<'a>(
+    resource_name: &str,
+    field_name: &str,
+    buf: &'a mut [u8; 160],
+    cached_len: &mut Option<usize>,
+) -> Option<&'a str> {
+    let total = if let Some(len) = *cached_len {
+        len
+    } else {
+        let r = resource_name.as_bytes();
+        let f = field_name.as_bytes();
+        let len = r.len() + 1 + f.len();
+        if len > buf.len() {
+            return None;
+        }
+        buf[..r.len()].copy_from_slice(r);
+        buf[r.len()] = b':';
+        buf[r.len() + 1..len].copy_from_slice(f);
+        *cached_len = Some(len);
+        len
+    };
+    std::str::from_utf8(&buf[..total]).ok()
 }

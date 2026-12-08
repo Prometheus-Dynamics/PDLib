@@ -5,6 +5,7 @@
 use crate::types::ValueType;
 use crate::value::Value;
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
@@ -80,10 +81,8 @@ pub fn monotonic_now_ns() -> u64 {
 
 #[derive(Debug)]
 struct SlotInner<T> {
-    latest: Option<Sample<T>>,
     history: VecDeque<Sample<T>>,
     max_history: usize,
-    connected: bool,
     generation: u64,
 }
 
@@ -92,26 +91,69 @@ struct SlotInner<T> {
 pub struct SignalSlot<T> {
     inner: RwLock<SlotInner<T>>,
     stale_timeout: Duration,
+    stale_timeout_ns: u64,
+    generation: AtomicU64,
+    received_ns: AtomicU64,
+    connected: AtomicBool,
 }
 
 impl<T: Clone> SignalSlot<T> {
     /// Create a new empty signal slot.
     #[must_use]
     pub fn new(max_history: usize, stale_timeout: Duration) -> Self {
+        let cap = max_history.max(1);
         Self {
             inner: RwLock::new(SlotInner {
-                latest: None,
-                history: VecDeque::with_capacity(max_history.min(64)),
-                max_history: max_history.max(1),
-                connected: true,
+                history: VecDeque::with_capacity(cap.min(64)),
+                max_history: cap,
                 generation: 0,
             }),
             stale_timeout,
+            stale_timeout_ns: u64::try_from(stale_timeout.as_nanos()).unwrap_or(u64::MAX),
+            generation: AtomicU64::new(0),
+            received_ns: AtomicU64::new(0),
+            connected: AtomicBool::new(true),
         }
     }
 
     /// Push a new sample into this slot.
     pub fn publish(&self, value: T, timestamp_ns: u64) {
+        self.publish_at(value, timestamp_ns, monotonic_now_ns());
+    }
+
+    /// Push a new sample using a pre-captured local monotonic reception timestamp.
+    pub fn publish_at(&self, value: T, timestamp_ns: u64, received_ns: u64) {
+        let ts = if timestamp_ns == 0 {
+            received_ns
+        } else {
+            timestamp_ns
+        };
+        if let Ok(mut guard) = self.inner.write() {
+            let next_gen = guard.generation.saturating_add(1);
+            guard.generation = next_gen;
+            if guard.history.len() >= guard.max_history {
+                guard.history.pop_front();
+            }
+            guard.history.push_back(Sample {
+                value,
+                timestamp_ns: ts,
+                received_ns,
+                generation: next_gen,
+            });
+            self.received_ns.store(received_ns, Ordering::Relaxed);
+            self.connected.store(true, Ordering::Relaxed);
+            self.generation.store(next_gen, Ordering::Release);
+        }
+    }
+
+    /// Push a new sample by reusing the oldest evicted ring entry's heap capacity in place.
+    ///
+    /// Once the ring buffer reaches `max_history`, steady-state publishes for heap-backed
+    /// types (`Vec<TagDetection>`, `PoseEstimate`) perform zero heap allocations.
+    pub fn publish_reuse(&self, timestamp_ns: u64, fill: impl FnOnce(&mut T))
+    where
+        T: Default,
+    {
         let received_ns = monotonic_now_ns();
         let ts = if timestamp_ns == 0 {
             received_ns
@@ -119,33 +161,43 @@ impl<T: Clone> SignalSlot<T> {
             timestamp_ns
         };
         if let Ok(mut guard) = self.inner.write() {
-            guard.generation = guard.generation.saturating_add(1);
-            let sample = Sample {
-                value,
-                timestamp_ns: ts,
-                received_ns,
-                generation: guard.generation,
+            let next_gen = guard.generation.saturating_add(1);
+            guard.generation = next_gen;
+            let mut sample = if guard.history.len() >= guard.max_history {
+                guard.history.pop_front().unwrap_or_else(|| Sample {
+                    value: T::default(),
+                    timestamp_ns: ts,
+                    received_ns,
+                    generation: next_gen,
+                })
+            } else {
+                Sample {
+                    value: T::default(),
+                    timestamp_ns: ts,
+                    received_ns,
+                    generation: next_gen,
+                }
             };
-            guard.latest = Some(sample.clone());
-            guard.connected = true;
-            if guard.history.len() >= guard.max_history {
-                guard.history.pop_front();
-            }
+            fill(&mut sample.value);
+            sample.timestamp_ns = ts;
+            sample.received_ns = received_ns;
+            sample.generation = next_gen;
             guard.history.push_back(sample);
+            self.received_ns.store(received_ns, Ordering::Relaxed);
+            self.connected.store(true, Ordering::Relaxed);
+            self.generation.store(next_gen, Ordering::Release);
         }
     }
 
     /// Mark the backing connection status.
     pub fn set_connected(&self, connected: bool) {
-        if let Ok(mut guard) = self.inner.write() {
-            guard.connected = connected;
-        }
+        self.connected.store(connected, Ordering::Release);
     }
 
     /// True if the backing connection is up.
     #[must_use]
     pub fn is_connected(&self) -> bool {
-        self.inner.read().map(|g| g.connected).unwrap_or(false)
+        self.connected.load(Ordering::Acquire)
     }
 
     /// Default staleness threshold configured for this slot.
@@ -154,10 +206,25 @@ impl<T: Clone> SignalSlot<T> {
         self.stale_timeout
     }
 
+    /// Borrow the latest sample without cloning under a brief read lock.
+    pub fn with_latest<R>(&self, f: impl FnOnce(Option<&Sample<T>>, bool) -> R) -> R {
+        let connected = self.connected.load(Ordering::Acquire);
+        let Ok(guard) = self.inner.read() else {
+            return f(None, connected);
+        };
+        f(guard.history.back(), connected)
+    }
+
     /// Read the latest sample snapshot.
     #[must_use]
     pub fn latest(&self) -> Option<Sample<T>> {
-        self.inner.read().ok().and_then(|g| g.latest.clone())
+        if self.generation.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| g.history.back().cloned())
     }
 
     /// Read bounded sample history (oldest to newest).
@@ -169,19 +236,17 @@ impl<T: Clone> SignalSlot<T> {
             .unwrap_or_default()
     }
 
-    /// Compute current [`SignalStatus`] using `max_age`.
+    /// Compute current [`SignalStatus`] using `max_age` (lock-free).
     #[must_use]
     pub fn status_within(&self, max_age: Duration) -> SignalStatus {
-        let Ok(guard) = self.inner.read() else {
-            return SignalStatus::NotAvailable;
-        };
-        if !guard.connected {
+        if !self.connected.load(Ordering::Acquire) {
             return SignalStatus::Disconnected;
         }
-        let Some(ref latest) = guard.latest else {
+        if self.generation.load(Ordering::Acquire) == 0 {
             return SignalStatus::NotAvailable;
-        };
-        let age_ns = monotonic_now_ns().saturating_sub(latest.received_ns);
+        }
+        let received_ns = self.received_ns.load(Ordering::Relaxed);
+        let age_ns = monotonic_now_ns().saturating_sub(received_ns);
         let max_ns = u64::try_from(max_age.as_nanos()).unwrap_or(u64::MAX);
         if age_ns > max_ns {
             SignalStatus::Stale
@@ -190,25 +255,38 @@ impl<T: Clone> SignalSlot<T> {
         }
     }
 
-    /// Compute current [`SignalStatus`] with the default staleness threshold.
+    /// Compute current [`SignalStatus`] with the default staleness threshold (lock-free).
     #[must_use]
     pub fn status(&self) -> SignalStatus {
-        self.status_within(self.stale_timeout)
+        if !self.connected.load(Ordering::Acquire) {
+            return SignalStatus::Disconnected;
+        }
+        if self.generation.load(Ordering::Acquire) == 0 {
+            return SignalStatus::NotAvailable;
+        }
+        let received_ns = self.received_ns.load(Ordering::Relaxed);
+        let age_ns = monotonic_now_ns().saturating_sub(received_ns);
+        if age_ns > self.stale_timeout_ns {
+            SignalStatus::Stale
+        } else {
+            SignalStatus::Ok
+        }
     }
 
-    /// Current update sequence / generation (`0` if never updated).
+    /// Current update sequence / generation (`0` if never updated, lock-free).
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.read().map(|g| g.generation).unwrap_or(0)
+        self.generation.load(Ordering::Acquire)
     }
 
-    /// Age since last sample arrived in seconds (`f64::INFINITY` if no sample yet).
+    /// Age since last sample arrived in seconds (`f64::INFINITY` if no sample yet, lock-free).
     #[must_use]
     pub fn age_seconds(&self) -> f64 {
-        let Some(latest) = self.latest() else {
+        if self.generation.load(Ordering::Acquire) == 0 {
             return f64::INFINITY;
-        };
-        let age_ns = monotonic_now_ns().saturating_sub(latest.received_ns);
+        }
+        let received_ns = self.received_ns.load(Ordering::Relaxed);
+        let age_ns = monotonic_now_ns().saturating_sub(received_ns);
         age_ns as f64 * 1e-9
     }
 
@@ -221,6 +299,30 @@ impl<T: Clone> SignalSlot<T> {
         } else {
             f64::INFINITY
         }
+    }
+
+    /// Compute `(age_s, status)` from a sample's `received_ns` and `connected` without re-locking.
+    #[inline]
+    #[must_use]
+    pub fn age_and_status(&self, received_ns: Option<u64>, connected: bool) -> (f64, SignalStatus) {
+        let Some(rec) = received_ns else {
+            let st = if connected {
+                SignalStatus::NotAvailable
+            } else {
+                SignalStatus::Disconnected
+            };
+            return (f64::INFINITY, st);
+        };
+        let age_ns = monotonic_now_ns().saturating_sub(rec);
+        let age_s = age_ns as f64 * 1e-9;
+        let st = if !connected {
+            SignalStatus::Disconnected
+        } else if age_ns > self.stale_timeout_ns {
+            SignalStatus::Stale
+        } else {
+            SignalStatus::Ok
+        };
+        (age_s, st)
     }
 }
 
@@ -291,15 +393,30 @@ impl<T: Clone> Signal<T> {
     /// }
     /// ```
     pub fn refresh(&self) -> &Self {
-        let latest = self.slot.latest();
-        let new_gen = latest.as_ref().map_or(0, |s| s.generation);
+        let slot_gen = self.slot.generation();
         if let Ok(mut cur) = self.cursor.write() {
+            if cur.has_refreshed && cur.last_seen_gen == slot_gen {
+                cur.updated = false;
+                return self;
+            }
+            let latest = self.slot.latest();
+            let new_gen = latest.as_ref().map_or(0, |s| s.generation);
             cur.updated = new_gen > cur.last_seen_gen;
             cur.last_seen_gen = new_gen;
             cur.snapshot = latest;
             cur.has_refreshed = true;
         }
         self
+    }
+
+    /// Borrow the active sample (refreshed snapshot or live latest) without cloning.
+    pub fn with_active<R>(&self, f: impl FnOnce(Option<&Sample<T>>) -> R) -> R {
+        if let Ok(cur) = self.cursor.read()
+            && cur.has_refreshed
+        {
+            return f(cur.snapshot.as_ref());
+        }
+        self.slot.with_latest(|s, _| f(s))
     }
 
     fn active_sample(&self) -> Option<Sample<T>> {
@@ -327,7 +444,7 @@ impl<T: Clone> Signal<T> {
     /// Monotonic sample sequence number (`0` if no sample has arrived).
     #[must_use]
     pub fn sequence(&self) -> u64 {
-        self.active_sample().map_or(0, |s| s.generation)
+        self.with_active(|s| s.map_or(0, |x| x.generation))
     }
 
     /// Alias for [`Self::sequence`].
@@ -339,16 +456,16 @@ impl<T: Clone> Signal<T> {
     /// True if at least one sample has arrived on this signal.
     #[must_use]
     pub fn is_present(&self) -> bool {
-        self.active_sample().is_some()
+        self.with_active(|s| s.is_some())
     }
 
     /// Seconds elapsed since the active sample arrived (`f64::INFINITY` if not present).
     #[must_use]
     pub fn age_seconds(&self) -> f64 {
-        let Some(sample) = self.active_sample() else {
+        let Some(received_ns) = self.with_active(|s| s.map(|x| x.received_ns)) else {
             return f64::INFINITY;
         };
-        let age_ns = monotonic_now_ns().saturating_sub(sample.received_ns);
+        let age_ns = monotonic_now_ns().saturating_sub(received_ns);
         age_ns as f64 * 1e-9
     }
 
@@ -372,7 +489,7 @@ impl<T: Clone> Signal<T> {
     /// Hardware / clock-synced sample timestamp in nanoseconds (`0` if not present).
     #[must_use]
     pub fn timestamp_ns(&self) -> u64 {
-        self.active_sample().map_or(0, |s| s.timestamp_ns)
+        self.with_active(|s| s.map_or(0, |x| x.timestamp_ns))
     }
 
     /// Hardware / clock-synced sample timestamp in seconds (`timestamp_ns * 1e-9`).
@@ -393,10 +510,10 @@ impl<T: Clone> Signal<T> {
         if !self.slot.is_connected() {
             return SignalStatus::Disconnected;
         }
-        let Some(sample) = self.active_sample() else {
+        let Some(received_ns) = self.with_active(|s| s.map(|x| x.received_ns)) else {
             return SignalStatus::NotAvailable;
         };
-        let age_ns = monotonic_now_ns().saturating_sub(sample.received_ns);
+        let age_ns = monotonic_now_ns().saturating_sub(received_ns);
         let max_ns = u64::try_from(max_age.as_nanos()).unwrap_or(u64::MAX);
         if age_ns > max_ns {
             SignalStatus::Stale
@@ -509,7 +626,7 @@ impl<T: Clone> Refreshable for Signal<T> {
 impl Signal<Value> {
     #[must_use]
     pub fn as_f64(&self) -> Option<f64> {
-        self.try_get().and_then(|v| v.as_f64())
+        self.with_active(|s| s.and_then(|x| x.value.as_f64()))
     }
 
     pub fn require_f64(&self) -> Result<f64, SignalError> {
@@ -523,7 +640,7 @@ impl Signal<Value> {
 
     #[must_use]
     pub fn as_i64(&self) -> Option<i64> {
-        self.try_get().and_then(|v| v.as_i64())
+        self.with_active(|s| s.and_then(|x| x.value.as_i64()))
     }
 
     pub fn require_i64(&self) -> Result<i64, SignalError> {
@@ -537,7 +654,7 @@ impl Signal<Value> {
 
     #[must_use]
     pub fn as_bool(&self) -> Option<bool> {
-        self.try_get().and_then(|v| v.as_bool())
+        self.with_active(|s| s.and_then(|x| x.value.as_bool()))
     }
 
     pub fn require_bool(&self) -> Result<bool, SignalError> {

@@ -28,27 +28,7 @@ pub fn use_simulated() -> SimWorld {
 impl SimWorld {
     /// Reset all simulated signals, connection flags, LED states, and parameters.
     pub fn reset(&self) {
-        if let Ok(mut g) = self.rt.pipelines.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.imus.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.leds.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.sensors.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.mounts.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.active_pipelines.write() {
-            g.clear();
-        }
-        if let Ok(mut g) = self.rt.sim_connected.write() {
-            g.clear();
-        }
+        self.rt.clear_simulated_state();
     }
 
     /// Inject a [`PoseEstimate`] for `(target, pipeline)`.
