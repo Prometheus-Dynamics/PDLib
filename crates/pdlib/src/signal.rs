@@ -104,7 +104,7 @@ impl<T: Clone> SignalSlot<T> {
         let cap = max_history.max(1);
         Self {
             inner: RwLock::new(SlotInner {
-                history: VecDeque::with_capacity(cap.min(64)),
+                history: VecDeque::new(),
                 max_history: cap,
                 generation: 0,
             }),

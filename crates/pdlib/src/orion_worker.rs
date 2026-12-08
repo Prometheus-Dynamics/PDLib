@@ -353,6 +353,7 @@ fn set_conn(
     runtime.set_endpoint_connected(endpoint, state);
 }
 
+#[inline(never)]
 fn attach_helios_topics(
     orion: &Orion,
     res_name: &str,
@@ -411,6 +412,7 @@ fn attach_helios_topics(
     }
 }
 
+#[inline(never)]
 fn attach_requested_lemnos(
     orion: &Orion,
     available: &[String],
@@ -520,6 +522,7 @@ fn drain_subscription(
     }
 }
 
+#[inline(never)]
 fn handle_action(
     orion: &Orion,
     helios_resources: &[String],
@@ -701,6 +704,7 @@ fn pick_resource<'a>(resources: &'a [String], selector: Option<&str>) -> Result<
     )))
 }
 
+#[inline(never)]
 fn call_helios_json(
     orion: &Orion,
     resource: &str,
@@ -750,6 +754,7 @@ fn call_helios_json(
 }
 
 /// Auto-load the 32-byte raw or 64-hex-char Orion operator identity key.
+#[inline(never)]
 fn load_operator_identity(explicit: Option<&Path>) -> Option<Identity> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     if let Some(p) = explicit {

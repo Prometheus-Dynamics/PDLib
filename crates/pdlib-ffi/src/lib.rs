@@ -67,18 +67,26 @@ fn arg_err(msg: &str) -> Failed {
     Failed(PDLIB_E_ARGUMENT, msg.to_owned())
 }
 
+#[cold]
+#[inline(never)]
+fn record_failed(Failed(code, msg): Failed) -> i32 {
+    remember(&msg);
+    code
+}
+
+#[cold]
+#[inline(never)]
+fn record_panic() -> i32 {
+    remember("pdlib panicked across FFI boundary");
+    PDLIB_E_INTERNAL
+}
+
 #[inline]
 fn guarded(body: impl FnOnce() -> Result<i32, Failed>) -> i32 {
     match catch_unwind(AssertUnwindSafe(body)) {
         Ok(Ok(code)) => code,
-        Ok(Err(Failed(code, msg))) => {
-            remember(&msg);
-            code
-        }
-        Err(_) => {
-            remember("pdlib panicked across FFI boundary");
-            PDLIB_E_INTERNAL
-        }
+        Ok(Err(f)) => record_failed(f),
+        Err(_) => record_panic(),
     }
 }
 
@@ -298,16 +306,28 @@ fn meta_from_snapshot(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn null_arg_err(what: &str) -> Failed {
+    Failed(PDLIB_E_ARGUMENT, format!("{what} is null"))
+}
+
+#[cold]
+#[inline(never)]
+fn utf8_arg_err(what: &str) -> Failed {
+    Failed(PDLIB_E_ARGUMENT, format!("{what} is not valid UTF-8"))
+}
+
 /// # Safety
 /// `ptr` must be null or a valid NUL-terminated UTF-8 string outliving `'a`.
 unsafe fn read_cstr<'a>(ptr: *const c_char, what: &str) -> Result<&'a str, Failed> {
     if ptr.is_null() {
-        return Err(arg_err(&format!("{what} is null")));
+        return Err(null_arg_err(what));
     }
     // SAFETY: Caller guarantees non-null valid NUL-terminated string.
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
-        .map_err(|_| arg_err(&format!("{what} is not valid UTF-8")))
+        .map_err(|_| utf8_arg_err(what))
 }
 
 /// # Safety
@@ -1070,8 +1090,8 @@ pub unsafe extern "C" fn pdlib_pipeline_set_param_json(
         let k = unsafe { read_cstr(key, "key")? };
         // SAFETY: Validated non-null string.
         let vj = unsafe { read_cstr(value_json, "value_json")? };
-        let parsed: serde_json::Value =
-            serde_json::from_str(vj).map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
+        let parsed: serde_json::Value = serde_json::from_slice(vj.as_bytes())
+            .map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
         // SAFETY: Non-null handle.
         unsafe { &*pipeline }
             .0
@@ -1428,8 +1448,8 @@ pub unsafe extern "C" fn pdlib_sensor_set_json(
         let f = unsafe { read_cstr(field, "field")? };
         // SAFETY: Valid NUL-terminated string.
         let vj = unsafe { read_cstr(value_json, "value_json")? };
-        let parsed: serde_json::Value =
-            serde_json::from_str(vj).map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
+        let parsed: serde_json::Value = serde_json::from_slice(vj.as_bytes())
+            .map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
         // SAFETY: Non-null handle.
         unsafe { &*sensor }.0.set(f, Value::from_json(parsed))?;
         Ok(PDLIB_OK)
@@ -1736,8 +1756,8 @@ pub unsafe extern "C" fn pdlib_sim_inject_port_json(
         let port_name = unsafe { read_cstr(port, "port")? };
         // SAFETY: Validated string.
         let vj = unsafe { read_cstr(value_json, "value_json")? };
-        let parsed: serde_json::Value =
-            serde_json::from_str(vj).map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
+        let parsed: serde_json::Value = serde_json::from_slice(vj.as_bytes())
+            .map_err(|e| arg_err(&format!("invalid value_json: {e}")))?;
         sim_handle().inject_port(t, p, port_name, Value::from_json(parsed), timestamp_ns);
         Ok(PDLIB_OK)
     })

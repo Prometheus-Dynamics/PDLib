@@ -456,7 +456,7 @@ pub fn decode_orion_field(ty: FieldType, payload: &[u8]) -> Option<Value> {
         }
         FieldType::Text => {
             let text = std::str::from_utf8(payload).ok()?;
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(text) {
+            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(payload) {
                 Some(Value::from_json(json))
             } else {
                 Some(Value::String(text.to_owned()))

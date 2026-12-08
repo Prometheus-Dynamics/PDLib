@@ -210,6 +210,7 @@ impl PacketIngestor {
     }
 
     /// Decode and route a `<resource>.detections` JSON payload (zero-DOM streaming path).
+    #[inline(never)]
     pub fn ingest_detections(
         &mut self,
         endpoint: &str,
@@ -237,6 +238,7 @@ impl PacketIngestor {
     }
 
     /// Decode and route a `<resource>.outputs` JSON payload (zero-DOM streaming path).
+    #[inline(never)]
     pub fn ingest_outputs(
         &mut self,
         endpoint: &str,
@@ -264,6 +266,7 @@ impl PacketIngestor {
     }
 
     /// Decode and route a `<resource>.board_fast` JSON payload (zero-DOM streaming path).
+    #[inline(never)]
     pub fn ingest_board_fast(
         &mut self,
         endpoint: &str,
@@ -612,6 +615,7 @@ struct FastValueSeed;
 
 impl<'de> DeserializeSeed<'de> for FastValueSeed {
     type Value = Value;
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Value, D::Error> {
         struct Vis;
         impl<'de> Visitor<'de> for Vis {
@@ -806,6 +810,7 @@ struct PortsMapSeed<'a> {
 
 impl<'de> DeserializeSeed<'de> for PortsMapSeed<'_> {
     type Value = ();
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         struct Vis<'a>(&'a mut IngestScratch);
         impl<'de> Visitor<'de> for Vis<'_> {
@@ -841,6 +846,7 @@ struct PortEntrySeed;
 
 impl<'de> DeserializeSeed<'de> for PortEntrySeed {
     type Value = (Value, Option<ValueType>, u64);
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(
         self,
         deserializer: D,
@@ -980,6 +986,7 @@ struct Vec3Seed;
 
 impl<'de> DeserializeSeed<'de> for Vec3Seed {
     type Value = Option<Vec3>;
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<Option<Vec3>, D::Error> {
         struct Vis;
         impl<'de> Visitor<'de> for Vis {
@@ -1027,6 +1034,7 @@ struct QuatSeed;
 
 impl<'de> DeserializeSeed<'de> for QuatSeed {
     type Value = Option<Quaternion>;
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(
         self,
         deserializer: D,
@@ -1280,6 +1288,7 @@ struct TagPosesSeqSeed<'a> {
 
 impl<'de> DeserializeSeed<'de> for TagPosesSeqSeed<'_> {
     type Value = ();
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         struct ItemSeed;
         impl<'de> DeserializeSeed<'de> for ItemSeed {
@@ -1349,6 +1358,7 @@ struct DetectionsSeqSeed<'a> {
 
 impl<'de> DeserializeSeed<'de> for DetectionsSeqSeed<'_> {
     type Value = ();
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         struct TagSeed {
             mount: Transform3d,
@@ -1559,6 +1569,7 @@ struct PoseEstimateSeed<'a> {
 
 impl<'de> DeserializeSeed<'de> for PoseEstimateSeed<'_> {
     type Value = bool;
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
         struct Vis<'a>(&'a mut PoseEstimate);
         impl<'de> Visitor<'de> for Vis<'_> {
@@ -1693,6 +1704,7 @@ struct ImuSampleSeed<'a>(&'a mut ImuSample);
 
 impl<'de> DeserializeSeed<'de> for ImuSampleSeed<'_> {
     type Value = bool;
+    #[inline(never)]
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<bool, D::Error> {
         struct Vis<'a>(&'a mut ImuSample);
         impl<'de> Visitor<'de> for Vis<'_> {

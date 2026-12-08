@@ -338,13 +338,18 @@ unsafe fn write_jlong_array(env: *mut JNIEnv, arr: jlongArray, src: &[i64]) -> b
     true
 }
 
+#[cold]
+#[inline(never)]
+fn jni_record_panic() -> jint {
+    remember("JNI entrypoint panicked");
+    PDLIB_E_INTERNAL
+}
+
+#[inline]
 fn jni_guard_i32(f: impl FnOnce() -> jint) -> jint {
     match catch_unwind(AssertUnwindSafe(f)) {
         Ok(v) => v,
-        Err(_) => {
-            remember("JNI entrypoint panicked");
-            PDLIB_E_INTERNAL
-        }
+        Err(_) => jni_record_panic(),
     }
 }
 
@@ -907,7 +912,7 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineSetPar
         }) else {
             return PDLIB_E_ARGUMENT;
         };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&vj) else {
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(vj.as_bytes()) else {
             return PDLIB_E_ARGUMENT;
         };
         // SAFETY: Valid `PdPipeline` handle.
@@ -1278,7 +1283,7 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_simInjectPortJ
         ) else {
             return PDLIB_E_ARGUMENT;
         };
-        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&vj) else {
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(vj.as_bytes()) else {
             return PDLIB_E_ARGUMENT;
         };
         crate::sim_handle().inject_port(&t, &p, &port_name, Value::from_json(parsed), ts_ns as u64);
