@@ -14,9 +14,9 @@ rust-version = "1.100.1"
 repository = "https://github.com/Prometheus-Dynamics/PDLib"
 
 [workspace.dependencies]
-orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "108ef2d4a616780728c571929f15dcefe11e99da", default-features = false, features = ["topics", "records", "actions", "provider"] }
-orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "108ef2d4a616780728c571929f15dcefe11e99da" }
-orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "108ef2d4a616780728c571929f15dcefe11e99da" }
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd", default-features = false, features = ["topics", "records", "actions", "provider"] }
+orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "2f7740c194c1b19dbec354b7da6fe1dc244cb6cd" }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
