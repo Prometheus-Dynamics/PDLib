@@ -263,6 +263,16 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.pdlib_pipeline_pose.restype = c_i32
     lib.pdlib_pipeline_pose_on.argtypes = [c_vp, c_cp, ctypes.POINTER(PdPoseEstimate)]
     lib.pdlib_pipeline_pose_on.restype = c_i32
+    lib.pdlib_pipeline_tags.argtypes = [
+        c_vp, ctypes.POINTER(PdTagDetection), c_sz, ctypes.POINTER(c_sz), ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+    ]
+    lib.pdlib_pipeline_tags.restype = c_i32
+    lib.pdlib_pipeline_tags_on.argtypes = [
+        c_vp, c_cp, ctypes.POINTER(PdTagDetection), c_sz, ctypes.POINTER(c_sz), ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+    ]
+    lib.pdlib_pipeline_tags_on.restype = c_i32
+    lib.pdlib_pipeline_has_tag.argtypes = [c_vp, c_i32]
+    lib.pdlib_pipeline_has_tag.restype = c_i32
     lib.pdlib_pipeline_output.argtypes = [
         c_vp, c_cp, ctypes.POINTER(PdPortMeta), ctypes.c_char_p, c_sz, ctypes.POINTER(c_sz)
     ]
@@ -313,6 +323,8 @@ def _bind(lib: ctypes.CDLL) -> None:
 
     lib.pdlib_sim_inject_pose.argtypes = [c_cp, c_cp, ctypes.POINTER(PdPoseEstimate)]
     lib.pdlib_sim_inject_pose.restype = c_i32
+    lib.pdlib_sim_inject_tags.argtypes = [c_cp, c_cp, ctypes.POINTER(PdTagDetection), c_sz, c_u64]
+    lib.pdlib_sim_inject_tags.restype = c_i32
     lib.pdlib_sim_inject_port_json.argtypes = [c_cp, c_cp, c_cp, c_cp, c_u64]
     lib.pdlib_sim_inject_port_json.restype = c_i32
     lib.pdlib_sim_inject_imu.argtypes = [c_cp, ctypes.POINTER(PdImuSample)]
@@ -389,11 +401,13 @@ from typing import Any
 from ._native import (
     PdImuSample,
     PdLedPattern,
+    PdPoint2d,
     PdPortMeta,
     PdPose3d,
     PdPoseEstimate,
     PdQuaternion,
     PdScalarSample,
+    PdTagDetection,
     PdVec3,
     lib,
 )
@@ -508,6 +522,29 @@ class PoseEstimate:
 
 
 @dataclass(frozen=True, slots=True)
+class TagDetection:
+    id: int
+    hamming: int
+    has_pose: bool
+    decision_margin: float
+    ambiguity: float
+    center: tuple[float, float]
+    corners: tuple[tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]]
+    camera_to_tag: Pose3d
+    robot_to_tag: Pose3d
+
+    @property
+    def distance_m(self) -> float:
+        t = self.camera_to_tag
+        return math.hypot(t.x, math.hypot(t.y, t.z))
+
+    @property
+    def yaw_to_tag_rad(self) -> float:
+        t = self.camera_to_tag
+        return math.atan2(t.y, t.x)
+
+
+@dataclass(frozen=True, slots=True)
 class ImuSample:
     orientation: Quaternion
     accel: Vec3
@@ -585,6 +622,53 @@ def _pose_from_c(c: PdPoseEstimate, prev: PoseEstimate | None = None) -> PoseEst
         ambiguity=c.ambiguity,
         status=st,
         std_devs=(sd[0], sd[1], sd[2], sd[3], sd[4], sd[5]),
+    )
+
+
+def _tag_from_c(c: PdTagDetection) -> TagDetection:
+    def _pose(cp: PdPose3d) -> Pose3d:
+        return Pose3d(
+            x=cp.translation.x,
+            y=cp.translation.y,
+            z=cp.translation.z,
+            qw=cp.rotation.w,
+            qx=cp.rotation.x,
+            qy=cp.rotation.y,
+            qz=cp.rotation.z,
+        )
+
+    corners = tuple((c.corners[i].x, c.corners[i].y) for i in range(4))
+    return TagDetection(
+        id=int(c.id),
+        hamming=int(c.hamming),
+        has_pose=bool(c.has_pose),
+        decision_margin=float(c.decision_margin),
+        ambiguity=float(c.ambiguity),
+        center=(float(c.center.x), float(c.center.y)),
+        corners=corners,  # type: ignore[arg-type]
+        camera_to_tag=_pose(c.camera_to_tag),
+        robot_to_tag=_pose(c.robot_to_tag),
+    )
+
+
+def _tag_to_c(t: TagDetection) -> PdTagDetection:
+    def _cpose(p: Pose3d) -> PdPose3d:
+        return PdPose3d(
+            translation=PdVec3(p.x, p.y, p.z),
+            rotation=PdQuaternion(p.qw, p.qx, p.qy, p.qz),
+        )
+
+    arr = (PdPoint2d * 4)(*(PdPoint2d(cx, cy) for cx, cy in t.corners[:4]))
+    return PdTagDetection(
+        camera_to_tag=_cpose(t.camera_to_tag),
+        robot_to_tag=_cpose(t.robot_to_tag),
+        center=PdPoint2d(t.center[0], t.center[1]),
+        corners=arr,
+        decision_margin=float(t.decision_margin),
+        ambiguity=float(t.ambiguity),
+        id=int(t.id),
+        hamming=int(t.hamming) & 0xFF,
+        has_pose=1 if t.has_pose else 0,
     )
 
 
@@ -877,6 +961,29 @@ class Pipeline:
     def output(self, port: str) -> PortSignal:
         return PortSignal(self, self._handle, port)
 
+    def april_tags(self) -> list[TagDetection]:
+        buf = (PdTagDetection * 16)()
+        n = ctypes.c_size_t(0)
+        _check(lib().pdlib_pipeline_tags(self._handle, buf, 16, ctypes.byref(n), None, None))
+        if n.value <= 16:
+            return [_tag_from_c(buf[i]) for i in range(n.value)]
+        big = (PdTagDetection * n.value)()
+        _check(lib().pdlib_pipeline_tags(self._handle, big, n.value, ctypes.byref(n), None, None))
+        return [_tag_from_c(big[i]) for i in range(n.value)]
+
+    def april_tags_on(self, port: str) -> list[TagDetection]:
+        buf = (PdTagDetection * 16)()
+        n = ctypes.c_size_t(0)
+        _check(lib().pdlib_pipeline_tags_on(self._handle, port.encode(), buf, 16, ctypes.byref(n), None, None))
+        if n.value <= 16:
+            return [_tag_from_c(buf[i]) for i in range(n.value)]
+        big = (PdTagDetection * n.value)()
+        _check(lib().pdlib_pipeline_tags_on(self._handle, port.encode(), big, n.value, ctypes.byref(n), None, None))
+        return [_tag_from_c(big[i]) for i in range(n.value)]
+
+    def has_tag(self, tag_id: int) -> bool:
+        return lib().pdlib_pipeline_has_tag(self._handle, int(tag_id)) == 1
+
     def ports(self) -> list[dict[str, str]]:
         n = ctypes.c_size_t(0)
         _check(lib().pdlib_pipeline_ports_json(self._handle, None, 0, ctypes.byref(n)))
@@ -915,6 +1022,16 @@ class Raze:
 
     def robot_pose(self) -> PoseSignal:
         return PoseSignal(self, self._handle, is_raze=True)
+
+    def april_tags(self) -> list[TagDetection]:
+        buf = (PdTagDetection * 16)()
+        n = ctypes.c_size_t(0)
+        _check(lib().pdlib_raze_tags(self._handle, buf, 16, ctypes.byref(n), None, None))
+        if n.value <= 16:
+            return [_tag_from_c(buf[i]) for i in range(n.value)]
+        big = (PdTagDetection * n.value)()
+        _check(lib().pdlib_raze_tags(self._handle, big, n.value, ctypes.byref(n), None, None))
+        return [_tag_from_c(big[i]) for i in range(n.value)]
 
     def has_tag(self, tag_id: int) -> bool:
         return lib().pdlib_raze_has_tag(self._handle, tag_id) == 1
@@ -1455,6 +1572,13 @@ def sim_inject_pose(
     _check(lib().pdlib_sim_inject_pose(target.encode(), pipeline.encode(), ctypes.byref(est)))
 
 
+def sim_inject_tags(
+    target: str, pipeline: str, tags: list[TagDetection] | tuple[TagDetection, ...], timestamp_ns: int = 0
+) -> None:
+    arr = (PdTagDetection * len(tags))(*(_tag_to_c(t) for t in tags))
+    _check(lib().pdlib_sim_inject_tags(target.encode(), pipeline.encode(), arr, len(tags), int(timestamp_ns)))
+
+
 def sim_inject_port(target: str, pipeline: str, port: str, value: Any, timestamp_ns: int = 0) -> None:
     _check(
         lib().pdlib_sim_inject_port_json(
@@ -1512,6 +1636,7 @@ __all__ = [
     "SignalError",
     "SignalStatus",
     "SimCamera",
+    "TagDetection",
     "ValueType",
     "Vec3",
     "VisionCamera",
@@ -1522,6 +1647,7 @@ __all__ = [
     "sim_inject_port",
     "sim_inject_pose",
     "sim_inject_scalar",
+    "sim_inject_tags",
     "use_live",
     "use_simulated",
 ]

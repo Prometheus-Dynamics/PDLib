@@ -2,6 +2,7 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /**
  * Optional PDLib configuration and simulation helpers.
@@ -42,6 +43,12 @@ public final class PDLib {
         String target, String pipeline, String port, String valueJson, long timestampNs
     ) {
         PdlibNative.simInjectPortJson(target, pipeline, port, valueJson, timestampNs);
+    }
+
+    public static void simInjectTags(
+        String target, String pipeline, List<TagDetection> tags, long timestampNs
+    ) {
+        PdlibNative.simInjectTags(target, pipeline, TagDetection.pack(tags), timestampNs);
     }
 
     public static void simInjectImu(

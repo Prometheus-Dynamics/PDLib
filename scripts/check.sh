@@ -22,6 +22,7 @@ cargo test --workspace
 cargo run -p pdlib-gen -- --check
 cargo run -p pdlib --example quickstart
 cargo run -p pdlib --example sim_camera
+cargo run -p pdlib --example apriltag_and_localization
 
 echo "=== 2. Build release libpdlib.so (host) ==="
 cargo build --release -p pdlib-ffi
@@ -44,6 +45,21 @@ g++ -std=c++20 -Wall -Wextra -Werror \
     -L"$TARGET_DIR/release" -Wl,-rpath,"$TARGET_DIR/release" -lpdlib -lm \
     -o "$SCRATCH/cpp_smoke"
 "$SCRATCH/cpp_smoke"
+
+for cpp_ex in \
+    "$ROOT/examples/frc/cpp/custom_pipeline_and_ml_example.cpp" \
+    "$ROOT/examples/frc/cpp/imu_led_and_sensors_example.cpp" \
+    "$ROOT/examples/frc/cpp/offline_unit_test_example.cpp"; do
+    out_bin="$SCRATCH/$(basename "${cpp_ex%.cpp}")"
+    g++ -std=c++20 -Wall -Wextra -Werror \
+        -I"$ROOT/bindings/cpp/include" -I"$ROOT/bindings/c/include" \
+        "$cpp_ex" \
+        -L"$TARGET_DIR/release" -Wl,-rpath,"$TARGET_DIR/release" -lpdlib -lm \
+        -o "$out_bin"
+    if [[ "$(basename "$out_bin")" == "offline_unit_test_example" ]]; then
+        "$out_bin"
+    fi
+done
 
 if command -v cmake >/dev/null 2>&1; then
     CMAKE_BUILD="$SCRATCH/cmake-pkg-build"
@@ -76,8 +92,11 @@ fi
 echo "=== 5. Python ctypes smoke test + FRC example syntax check ==="
 PYTHONPATH="$ROOT/bindings/python" PDLIB_LIB_PATH="$HOST_SO" \
     python3 "$ROOT/examples/python/smoke.py"
-python3 -m py_compile "$ROOT/examples/frc/python/robot_vision_example.py"
-python3 -m py_compile "$ROOT/examples/frc/python/sim_camera_example.py"
+PYTHONPATH="$ROOT/bindings/python" PDLIB_LIB_PATH="$HOST_SO" \
+    python3 "$ROOT/examples/frc/python/offline_unit_test_example.py"
+for py_ex in "$ROOT"/examples/frc/python/*.py; do
+    python3 -m py_compile "$py_ex"
+done
 
 echo "=== 6. Java JNI smoke test + bundled pdlib-core.jar native loader test ==="
 if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
@@ -92,6 +111,14 @@ if command -v javac >/dev/null 2>&1 && command -v java >/dev/null 2>&1; then
         "$ROOT/examples/java/SmokeTest.java"
     # Run WITHOUT -Dpdlib.library.path or -Djava.library.path to verify bundled JAR native extraction!
     java -cp "$SCRATCH/pdlib-core-bundled.jar:$JAVA_SMOKE" SmokeTest
+
+    JAVA_FRC_CORE="$SCRATCH/java-frc-core"
+    rm -rf "$JAVA_FRC_CORE" && mkdir -p "$JAVA_FRC_CORE"
+    javac --release 17 -cp "$SCRATCH/pdlib-core-bundled.jar" -d "$JAVA_FRC_CORE" \
+        "$ROOT/examples/frc/java/CustomPipelineAndMlExample.java" \
+        "$ROOT/examples/frc/java/ImuLedAndSensorsExample.java" \
+        "$ROOT/examples/frc/java/OfflineUnitTestExample.java"
+    java -cp "$SCRATCH/pdlib-core-bundled.jar:$JAVA_FRC_CORE" frc.robot.OfflineUnitTestExample
 
     if command -v gradle >/dev/null 2>&1; then
         echo "=== 6b. Gradle :pdlib-core:jar + :pdlib-wpilib:jar (against WPILib wpimath-java) ==="

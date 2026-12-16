@@ -74,6 +74,29 @@ def main() -> None:
     assert math.isclose(est.std_devs[5], 0.02)
     assert reef_pose.has_updated()
 
+    pdlib.sim_inject_tags(
+        "raze-front",
+        "reef-loc",
+        [
+            pdlib.TagDetection(
+                id=7,
+                hamming=0,
+                has_pose=True,
+                decision_margin=82.5,
+                ambiguity=0.03,
+                center=(642.0, 395.0),
+                corners=((610.0, 360.0), (674.0, 360.0), (674.0, 430.0), (610.0, 430.0)),
+                camera_to_tag=pdlib.Pose3d(x=1.80, y=-0.30, z=0.25),
+                robot_to_tag=pdlib.Pose3d(x=2.05, y=-0.30, z=0.45),
+            )
+        ],
+        timestamp_ns=4_100_000_000,
+    )
+    tags = reef.april_tags()
+    assert len(tags) == 1 and tags[0].id == 7
+    assert reef.has_tag(7) and front.has_tag(7)
+    assert math.isclose(tags[0].distance_m, math.hypot(1.80, -0.30, 0.25))
+
     sample = imu_sig.refresh().require()
     assert math.isclose(sample.yaw_rad, 0.65, abs_tol=1e-6)
 

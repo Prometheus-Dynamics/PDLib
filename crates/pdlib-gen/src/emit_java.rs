@@ -36,6 +36,11 @@ pub fn generate() -> Vec<GeneratedFile> {
             content: emit_pose_estimate_java(),
         },
         GeneratedFile {
+            rel_path: "bindings/java/pdlib-core/src/main/java/ca/pd/lib/TagDetection.java"
+                .to_owned(),
+            content: emit_tag_detection_java(),
+        },
+        GeneratedFile {
             rel_path: "bindings/java/pdlib-core/src/main/java/ca/pd/lib/ImuSample.java".to_owned(),
             content: emit_imu_sample_java(),
         },
@@ -241,6 +246,7 @@ public final class PdlibNative {{
     public static native long razePipeline(long handle, String name);
     public static native int razePose(long handle, double[] outDoubles, long[] outLongs);
     public static native int razePoseDirect(long handle, ByteBuffer outBuf);
+    public static native double[] razeTags(long handle);
     public static native boolean razeHasTag(long handle, int tagId);
     public static native int razeSwitchPipeline(long handle, String name);
     public static native int razeSetMount(
@@ -254,6 +260,9 @@ public final class PdlibNative {{
     public static native int pipelinePoseDirect(long handle, ByteBuffer outBuf);
     public static native int pipelinePoseOn(long handle, String port, double[] outDoubles, long[] outLongs);
     public static native int pipelinePoseOnDirect(long handle, ByteBuffer portUtf8, ByteBuffer outBuf);
+    public static native double[] pipelineTags(long handle);
+    public static native double[] pipelineTagsOn(long handle, String port);
+    public static native boolean pipelineHasTag(long handle, int tagId);
     public static native String pipelineOutputJson(
         long handle, String port, double[] outDoubles, long[] outLongs
     );
@@ -302,6 +311,9 @@ public final class PdlibNative {{
     );
     public static native int simInjectPortJson(
         String target, String pipeline, String port, String valueJson, long timestampNs
+    );
+    public static native int simInjectTags(
+        String target, String pipeline, double[] packedTags, long timestampNs
     );
     public static native int simInjectImu(
         String target,
@@ -376,6 +388,7 @@ fn emit_pdlib_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /**
  * Optional PDLib configuration and simulation helpers.
@@ -416,6 +429,12 @@ public final class PDLib {{
         String target, String pipeline, String port, String valueJson, long timestampNs
     ) {{
         PdlibNative.simInjectPortJson(target, pipeline, port, valueJson, timestampNs);
+    }}
+
+    public static void simInjectTags(
+        String target, String pipeline, List<TagDetection> tags, long timestampNs
+    ) {{
+        PdlibNative.simInjectTags(target, pipeline, TagDetection.pack(tags), timestampNs);
     }}
 
     public static void simInjectImu(
@@ -675,6 +694,176 @@ public final class PoseEstimate {{
                 b.getDouble(112), b.getDouble(120), b.getDouble(128)
             }}
         );
+    }}
+}}
+"#
+    )
+}
+
+fn emit_tag_detection_java() -> String {
+    format!(
+        r#"// {GENERATED_BANNER}
+package ca.pd.lib;
+
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
+
+/** Single AprilTag fiducial detection (corners in pixels; cameraToTag / robotToTag in SI + FLU). */
+public final class TagDetection {{
+    private static final int PACKED_STRIDE = 28;
+
+    public final int id;
+    public final int hamming;
+    public final boolean hasPose;
+    public final double decisionMargin;
+    public final double ambiguity;
+    public final double centerX;
+    public final double centerY;
+    public final double[] cornersX;
+    public final double[] cornersY;
+    public final Pose3d cameraToTag;
+    public final Pose3d robotToTag;
+
+    public TagDetection(
+        int id,
+        int hamming,
+        boolean hasPose,
+        double decisionMargin,
+        double ambiguity,
+        double centerX,
+        double centerY,
+        double[] cornersX,
+        double[] cornersY,
+        Pose3d cameraToTag,
+        Pose3d robotToTag
+    ) {{
+        this.id = id;
+        this.hamming = hamming;
+        this.hasPose = hasPose;
+        this.decisionMargin = decisionMargin;
+        this.ambiguity = ambiguity;
+        this.centerX = centerX;
+        this.centerY = centerY;
+        this.cornersX = (cornersX != null && cornersX.length == 4) ? cornersX.clone() : new double[4];
+        this.cornersY = (cornersY != null && cornersY.length == 4) ? cornersY.clone() : new double[4];
+        this.cameraToTag = cameraToTag != null ? cameraToTag : new Pose3d(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+        this.robotToTag = robotToTag != null ? robotToTag : new Pose3d(0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0);
+    }}
+
+    public static TagDetection of(
+        int id,
+        Pose3d cameraToTag,
+        Pose3d robotToTag,
+        double centerX,
+        double centerY,
+        double decisionMargin,
+        double ambiguity
+    ) {{
+        return new TagDetection(
+            id,
+            0,
+            true,
+            decisionMargin,
+            ambiguity,
+            centerX,
+            centerY,
+            new double[4],
+            new double[4],
+            cameraToTag,
+            robotToTag
+        );
+    }}
+
+    /** Planar or 3D range from the camera optical origin to the tag center in meters. */
+    public double distanceMeters() {{
+        return Math.hypot(cameraToTag.x, Math.hypot(cameraToTag.y, cameraToTag.z));
+    }}
+
+    /** Horizontal bearing from camera forward (+X) toward left (+Y) in radians. */
+    public double yawToTagRad() {{
+        return Math.atan2(cameraToTag.y, cameraToTag.x);
+    }}
+
+    /** Elevation angle from camera forward (+X) toward up (+Z) in radians. */
+    public double pitchToTagRad() {{
+        return Math.atan2(cameraToTag.z, Math.hypot(cameraToTag.x, cameraToTag.y));
+    }}
+
+    static List<TagDetection> unpack(double[] packed) {{
+        if (packed == null || packed.length < PACKED_STRIDE) {{
+            return Collections.emptyList();
+        }}
+        int count = packed.length / PACKED_STRIDE;
+        List<TagDetection> out = new ArrayList<>(count);
+        for (int i = 0; i < count; i++) {{
+            int o = i * PACKED_STRIDE;
+            Pose3d cam = new Pose3d(
+                packed[o], packed[o + 1], packed[o + 2],
+                packed[o + 3], packed[o + 4], packed[o + 5], packed[o + 6]
+            );
+            Pose3d rob = new Pose3d(
+                packed[o + 7], packed[o + 8], packed[o + 9],
+                packed[o + 10], packed[o + 11], packed[o + 12], packed[o + 13]
+            );
+            double[] cx = new double[] {{packed[o + 16], packed[o + 18], packed[o + 20], packed[o + 22]}};
+            double[] cy = new double[] {{packed[o + 17], packed[o + 19], packed[o + 21], packed[o + 23]}};
+            int flags = (int) Math.round(packed[o + 27]);
+            out.add(new TagDetection(
+                (int) Math.round(packed[o + 26]),
+                flags & 0xff,
+                (flags & 256) != 0,
+                packed[o + 24],
+                packed[o + 25],
+                packed[o + 14],
+                packed[o + 15],
+                cx,
+                cy,
+                cam,
+                rob
+            ));
+        }}
+        return Collections.unmodifiableList(out);
+    }}
+
+    static double[] pack(List<TagDetection> tags) {{
+        if (tags == null || tags.isEmpty()) {{
+            return new double[0];
+        }}
+        double[] out = new double[tags.size() * PACKED_STRIDE];
+        for (int i = 0; i < tags.size(); i++) {{
+            TagDetection t = tags.get(i);
+            int o = i * PACKED_STRIDE;
+            out[o] = t.cameraToTag.x;
+            out[o + 1] = t.cameraToTag.y;
+            out[o + 2] = t.cameraToTag.z;
+            out[o + 3] = t.cameraToTag.qw;
+            out[o + 4] = t.cameraToTag.qx;
+            out[o + 5] = t.cameraToTag.qy;
+            out[o + 6] = t.cameraToTag.qz;
+            out[o + 7] = t.robotToTag.x;
+            out[o + 8] = t.robotToTag.y;
+            out[o + 9] = t.robotToTag.z;
+            out[o + 10] = t.robotToTag.qw;
+            out[o + 11] = t.robotToTag.qx;
+            out[o + 12] = t.robotToTag.qy;
+            out[o + 13] = t.robotToTag.qz;
+            out[o + 14] = t.centerX;
+            out[o + 15] = t.centerY;
+            out[o + 16] = t.cornersX[0];
+            out[o + 17] = t.cornersY[0];
+            out[o + 18] = t.cornersX[1];
+            out[o + 19] = t.cornersY[1];
+            out[o + 20] = t.cornersX[2];
+            out[o + 21] = t.cornersY[2];
+            out[o + 22] = t.cornersX[3];
+            out[o + 23] = t.cornersY[3];
+            out[o + 24] = t.decisionMargin;
+            out[o + 25] = t.ambiguity;
+            out[o + 26] = t.id;
+            out[o + 27] = (t.hamming & 0xff) | (t.hasPose ? 256 : 0);
+        }}
+        return out;
     }}
 }}
 "#
@@ -1153,6 +1342,7 @@ fn emit_pipeline_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /** First-class handle to any named Daedalus pipeline on a target board. */
 public final class Pipeline implements AutoCloseable {{
@@ -1176,6 +1366,18 @@ public final class Pipeline implements AutoCloseable {{
 
     public PortSignal output(String port) {{
         return new PortSignal(handle, port);
+    }}
+
+    public List<TagDetection> aprilTags() {{
+        return TagDetection.unpack(PdlibNative.pipelineTags(handle));
+    }}
+
+    public List<TagDetection> aprilTagsOn(String port) {{
+        return TagDetection.unpack(PdlibNative.pipelineTagsOn(handle, port));
+    }}
+
+    public boolean hasTag(int id) {{
+        return PdlibNative.pipelineHasTag(handle, id);
     }}
 
     public String portsJson() {{
@@ -1216,6 +1418,7 @@ fn emit_raze_java() -> String {
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /** HeliOS Raze / ESP32 vision camera handle. Construct directly with IP, hostname, board ID, or friendly name. */
 public final class Raze implements AutoCloseable {{
@@ -1235,6 +1438,10 @@ public final class Raze implements AutoCloseable {{
 
     public PoseSignal robotPose() {{
         return new PoseSignal(handle, null, true);
+    }}
+
+    public List<TagDetection> aprilTags() {{
+        return TagDetection.unpack(PdlibNative.razeTags(handle));
     }}
 
     public boolean hasTag(int id) {{

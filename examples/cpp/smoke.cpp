@@ -79,6 +79,19 @@ int main() {
     assert(std::abs(pose.std_devs[0] - 0.05) < 1e-9);
     assert(std::abs(pose.std_devs[5] - 0.02) < 1e-9);
 
+    PdTagDetection tag{};
+    tag.id = 7;
+    tag.has_pose = 1;
+    tag.decision_margin = 82.5;
+    tag.ambiguity = 0.03;
+    tag.center = {642.0, 395.0};
+    tag.camera_to_tag = {{1.80, -0.30, 0.25}, {1.0, 0.0, 0.0, 0.0}};
+    tag.robot_to_tag = {{2.05, -0.30, 0.45}, {1.0, 0.0, 0.0, 0.0}};
+    pdlib::sim::inject_tags("raze-front", "reef-loc", {tag}, 2'100'000'000ULL);
+    auto tags = reef.april_tags();
+    assert(tags.size() == 1 && tags[0].id == 7);
+    assert(reef.has_tag(7) && front.has_tag(7));
+
     auto imu_out = imuSig.Refresh().GetOrThrow();
     assert(std::abs(imu_out.yaw_rad - 1.1) < 1e-9);
 

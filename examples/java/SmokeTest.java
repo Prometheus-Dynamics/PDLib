@@ -91,6 +91,27 @@ public final class SmokeTest {
             check(Math.abs(fused.stdDevs[0] - 0.10) < 1e-9, "stdDevs x mismatch");
             check(Math.abs(fused.stdDevs[5] - 0.04) < 1e-9, "stdDevs yaw mismatch");
 
+            PDLib.simInjectTags(
+                "raze-front",
+                "reef-loc",
+                java.util.List.of(
+                    TagDetection.of(
+                        7,
+                        Pose3d.fromXyzYaw(1.80, -0.30, 0.25, 0.0),
+                        Pose3d.fromXyzYaw(2.05, -0.30, 0.45, 0.0),
+                        642.0,
+                        395.0,
+                        82.5,
+                        0.03
+                    )
+                ),
+                3_200_000_000L
+            );
+            var tags = reef.aprilTags();
+            check(tags.size() == 1 && tags.get(0).id == 7, "expected AprilTag id 7");
+            check(reef.hasTag(7) && front.hasTag(7), "expected hasTag(7) true");
+            check(Math.abs(tags.get(0).distanceMeters() - Math.hypot(1.80, Math.hypot(-0.30, 0.25))) < 1e-9, "tag distance mismatch");
+
             ImuSample s = imuSig.refresh().getOrThrow();
             check(Math.abs(s.yawRad - 0.85) < 1e-6, "imu yaw mismatch");
 

@@ -536,6 +536,20 @@ public:
         return out;
     }}
 
+    [[nodiscard]] std::vector<PdTagDetection> april_tags_on(std::string_view port) const {{
+        std::string p(port);
+        PdTagDetection stack[16];
+        size_t n = 0;
+        detail::check_rc(pdlib_pipeline_tags_on(handle_.get(), p.c_str(), stack, 16, &n, nullptr, nullptr));
+        if (n <= 16) {{
+            return std::vector<PdTagDetection>(stack, stack + n);
+        }}
+        std::vector<PdTagDetection> out(n);
+        detail::check_rc(pdlib_pipeline_tags_on(handle_.get(), p.c_str(), out.data(), n, &n, nullptr, nullptr));
+        out.resize(n);
+        return out;
+    }}
+
     [[nodiscard]] std::vector<double> output_f64_vec(std::string_view port) const {{
         std::string p(port);
         size_t n = 0;
@@ -1018,6 +1032,21 @@ inline void inject_pose(std::string_view target, std::string_view pipeline, cons
     }}
     c.tag_count = est.tag_count;
     detail::check_rc(pdlib_sim_inject_pose(std::string(target).c_str(), std::string(pipeline).c_str(), &c));
+}}
+
+inline void inject_tags(
+    std::string_view target,
+    std::string_view pipeline,
+    const std::vector<PdTagDetection> &tags,
+    uint64_t timestamp_ns = 0
+) {{
+    detail::check_rc(pdlib_sim_inject_tags(
+        std::string(target).c_str(),
+        std::string(pipeline).c_str(),
+        tags.data(),
+        tags.size(),
+        timestamp_ns
+    ));
 }}
 
 inline void inject_port_json(

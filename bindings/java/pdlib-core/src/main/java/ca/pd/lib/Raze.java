@@ -2,6 +2,7 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /** HeliOS Raze / ESP32 vision camera handle. Construct directly with IP, hostname, board ID, or friendly name. */
 public final class Raze implements AutoCloseable {
@@ -21,6 +22,10 @@ public final class Raze implements AutoCloseable {
 
     public PoseSignal robotPose() {
         return new PoseSignal(handle, null, true);
+    }
+
+    public List<TagDetection> aprilTags() {
+        return TagDetection.unpack(PdlibNative.razeTags(handle));
     }
 
     public boolean hasTag(int id) {

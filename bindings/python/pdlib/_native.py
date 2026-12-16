@@ -213,6 +213,16 @@ def _bind(lib: ctypes.CDLL) -> None:
     lib.pdlib_pipeline_pose.restype = c_i32
     lib.pdlib_pipeline_pose_on.argtypes = [c_vp, c_cp, ctypes.POINTER(PdPoseEstimate)]
     lib.pdlib_pipeline_pose_on.restype = c_i32
+    lib.pdlib_pipeline_tags.argtypes = [
+        c_vp, ctypes.POINTER(PdTagDetection), c_sz, ctypes.POINTER(c_sz), ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+    ]
+    lib.pdlib_pipeline_tags.restype = c_i32
+    lib.pdlib_pipeline_tags_on.argtypes = [
+        c_vp, c_cp, ctypes.POINTER(PdTagDetection), c_sz, ctypes.POINTER(c_sz), ctypes.POINTER(c_u64), ctypes.POINTER(c_i32)
+    ]
+    lib.pdlib_pipeline_tags_on.restype = c_i32
+    lib.pdlib_pipeline_has_tag.argtypes = [c_vp, c_i32]
+    lib.pdlib_pipeline_has_tag.restype = c_i32
     lib.pdlib_pipeline_output.argtypes = [
         c_vp, c_cp, ctypes.POINTER(PdPortMeta), ctypes.c_char_p, c_sz, ctypes.POINTER(c_sz)
     ]
@@ -263,6 +273,8 @@ def _bind(lib: ctypes.CDLL) -> None:
 
     lib.pdlib_sim_inject_pose.argtypes = [c_cp, c_cp, ctypes.POINTER(PdPoseEstimate)]
     lib.pdlib_sim_inject_pose.restype = c_i32
+    lib.pdlib_sim_inject_tags.argtypes = [c_cp, c_cp, ctypes.POINTER(PdTagDetection), c_sz, c_u64]
+    lib.pdlib_sim_inject_tags.restype = c_i32
     lib.pdlib_sim_inject_port_json.argtypes = [c_cp, c_cp, c_cp, c_cp, c_u64]
     lib.pdlib_sim_inject_port_json.restype = c_i32
     lib.pdlib_sim_inject_imu.argtypes = [c_cp, ctypes.POINTER(PdImuSample)]

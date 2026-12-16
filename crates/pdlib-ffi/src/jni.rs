@@ -19,9 +19,9 @@ use jni_sys::{
     jstring,
 };
 use pdlib::{
-    Config, Imu, ImuSample, LedRing, Pipeline, Pose3d, PoseEstimate, Quaternion, Raze, Sample,
-    Sensor, SignalStatus, SimBundle, SimCamera, SimLaunchOptions, SimSensorConfig, Transform3d,
-    Value, Vec3,
+    Config, Imu, ImuSample, LedRing, Pipeline, Point2d, Pose3d, PoseEstimate, Quaternion, Raze,
+    Sample, Sensor, SignalStatus, SimBundle, SimCamera, SimLaunchOptions, SimSensorConfig,
+    TagDetection, Transform3d, Value, Vec3,
 };
 use std::cell::RefCell;
 use std::ffi::CStr;
@@ -323,6 +323,63 @@ unsafe fn write_jdouble_array(env: *mut JNIEnv, arr: jdoubleArray, src: &[f64]) 
     true
 }
 
+/// Pack a slice of [`TagDetection`]s into a JVM `double[]` (28 doubles per tag).
+///
+/// # Safety
+/// `env` must be a valid `JNIEnv*`.
+unsafe fn tags_to_jdouble_array(env: *mut JNIEnv, tags: &[TagDetection]) -> jdoubleArray {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
+    const STRIDE: usize = 28;
+    let total = tags.len().saturating_mul(STRIDE);
+    let mut flat = Vec::with_capacity(total);
+    for t in tags {
+        flat.extend_from_slice(&[
+            t.camera_to_tag.translation.x,
+            t.camera_to_tag.translation.y,
+            t.camera_to_tag.translation.z,
+            t.camera_to_tag.rotation.w,
+            t.camera_to_tag.rotation.x,
+            t.camera_to_tag.rotation.y,
+            t.camera_to_tag.rotation.z,
+            t.robot_to_tag.translation.x,
+            t.robot_to_tag.translation.y,
+            t.robot_to_tag.translation.z,
+            t.robot_to_tag.rotation.w,
+            t.robot_to_tag.rotation.x,
+            t.robot_to_tag.rotation.y,
+            t.robot_to_tag.rotation.z,
+            t.center.x,
+            t.center.y,
+            t.corners[0].x,
+            t.corners[0].y,
+            t.corners[1].x,
+            t.corners[1].y,
+            t.corners[2].x,
+            t.corners[2].y,
+            t.corners[3].x,
+            t.corners[3].y,
+            t.decision_margin,
+            t.ambiguity,
+            f64::from(t.id),
+            f64::from(u32::from(t.hamming) | if t.has_pose { 256 } else { 0 }),
+        ]);
+    }
+    // SAFETY: Valid JNIEnv.
+    let vtable = unsafe { (**env).v1_1 };
+    // SAFETY: Creating `double[]` of exact length `flat.len()`.
+    let arr = unsafe { (vtable.NewDoubleArray)(env, flat.len() as jsize) };
+    if arr.is_null() {
+        return std::ptr::null_mut();
+    }
+    if !flat.is_empty() {
+        // SAFETY: Checked non-null array of length `flat.len()`.
+        unsafe { (vtable.SetDoubleArrayRegion)(env, arr, 0, flat.len() as jsize, flat.as_ptr()) };
+    }
+    arr
+}
+
 /// # Safety
 /// `env` must be a valid `JNIEnv*`; `arr` must be a valid `jlongArray` with length >= `src.len()`.
 unsafe fn write_jlong_array(env: *mut JNIEnv, arr: jlongArray, src: &[i64]) -> bool {
@@ -522,6 +579,27 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_razePoseDirect
         unsafe { write_direct_doubles_longs(dst, &doubles, &longs) };
         PDLIB_OK
     })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_razeTags(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jdoubleArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Valid `PdRaze` handle & JNIEnv.
+        unsafe { &*(handle as *const PdRaze) }
+            .0
+            .with_tags_latest(|sample, _, _| {
+                let tags = sample.map_or(&[][..], |s| s.value.as_slice());
+                unsafe { tags_to_jdouble_array(env, tags) }
+            })
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[unsafe(no_mangle)]
@@ -948,6 +1026,71 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineActiva
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineTags(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+) -> jdoubleArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Valid `PdPipeline` handle & JNIEnv.
+        unsafe { &*(handle as *const PdPipeline) }
+            .0
+            .with_tags_latest(|sample, _, _| {
+                let tags = sample.map_or(&[][..], |s| s.value.as_slice());
+                unsafe { tags_to_jdouble_array(env, tags) }
+            })
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineTagsOn(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    port: jstring,
+) -> jdoubleArray {
+    catch_unwind(AssertUnwindSafe(|| {
+        if handle == 0 {
+            return std::ptr::null_mut();
+        }
+        // SAFETY: Valid JVM string & `PdPipeline` handle.
+        unsafe {
+            with_jstring_str(env, port, |p| {
+                (&*(handle as *const PdPipeline))
+                    .0
+                    .with_tags_on_latest(p, |sample, _, _| {
+                        let tags = sample.map_or(&[][..], |s| s.value.as_slice());
+                        tags_to_jdouble_array(env, tags)
+                    })
+            })
+        }
+        .unwrap_or(std::ptr::null_mut())
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineHasTag(
+    _env: *mut JNIEnv,
+    _cls: jclass,
+    handle: jlong,
+    tag_id: jint,
+) -> jboolean {
+    if handle == 0 {
+        return false;
+    }
+    // SAFETY: Valid `PdPipeline` handle.
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { &*(handle as *const PdPipeline) }.0.has_tag(tag_id)
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_pipelineTriggerJson(
     env: *mut JNIEnv,
     _cls: jclass,
@@ -1369,6 +1512,70 @@ pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_simInjectPose(
             ..PoseEstimate::default()
         };
         crate::sim_handle().inject_pose(&t, &p, est);
+        PDLIB_OK
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_ca_pd_lib_internal_PdlibNative_simInjectTags(
+    env: *mut JNIEnv,
+    _cls: jclass,
+    target: jstring,
+    pipeline: jstring,
+    packed: jdoubleArray,
+    ts_ns: jlong,
+) -> jint {
+    jni_guard_i32(|| {
+        const STRIDE: usize = 28;
+        // SAFETY: Valid JVM strings.
+        let (Some(t), Some(p)) = (unsafe { jstring_to_string(env, target) }, unsafe {
+            jstring_to_string(env, pipeline)
+        }) else {
+            return PDLIB_E_ARGUMENT;
+        };
+        let mut tags = Vec::new();
+        if !packed.is_null() {
+            // SAFETY: Valid JNIEnv and jdoubleArray.
+            let vtable = unsafe { (**env).v1_1 };
+            // SAFETY: Valid JNI array.
+            let len = unsafe { (vtable.GetArrayLength)(env, packed) };
+            if len < 0 || !(len as usize).is_multiple_of(STRIDE) {
+                return PDLIB_E_ARGUMENT;
+            }
+            if len > 0 {
+                let mut raw = vec![0.0_f64; len as usize];
+                // SAFETY: Valid buffer matching array length.
+                unsafe { (vtable.GetDoubleArrayRegion)(env, packed, 0, len, raw.as_mut_ptr()) };
+                let (chunks, _) = raw.as_chunks::<STRIDE>();
+                tags.reserve(chunks.len());
+                for c in chunks {
+                    let flags = c[27].round() as i64;
+                    tags.push(TagDetection {
+                        camera_to_tag: Pose3d::new(
+                            Vec3::new(c[0], c[1], c[2]),
+                            Quaternion::new(c[3], c[4], c[5], c[6]),
+                        ),
+                        robot_to_tag: Pose3d::new(
+                            Vec3::new(c[7], c[8], c[9]),
+                            Quaternion::new(c[10], c[11], c[12], c[13]),
+                        ),
+                        center: Point2d { x: c[14], y: c[15] },
+                        corners: [
+                            Point2d { x: c[16], y: c[17] },
+                            Point2d { x: c[18], y: c[19] },
+                            Point2d { x: c[20], y: c[21] },
+                            Point2d { x: c[22], y: c[23] },
+                        ],
+                        decision_margin: c[24],
+                        ambiguity: c[25],
+                        id: c[26].round() as i32,
+                        hamming: (flags & 0xff) as u8,
+                        has_pose: (flags & 256) != 0,
+                    });
+                }
+            }
+        }
+        crate::sim_handle().inject_tags(&t, &p, tags, ts_ns as u64);
         PDLIB_OK
     })
 }

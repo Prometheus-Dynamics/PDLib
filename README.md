@@ -128,6 +128,15 @@ est = reef_pose.refresh().require()
 cx = algae_x.refresh().as_float(strict=True)
 ```
 
+## Examples
+
+Browse the full index in [examples/README.md](examples/README.md), including complete FRC 2027 examples across **Java**, **C++20**, **Python**, and **Rust**:
+- **AprilTag tracking & targeting** (`aprilTags()`, `hasTag()`, distance, bearing, `robotToTag`)
+- **Multi-camera localization integration** (`SwerveDrivePoseEstimator` + Eidos 6×6 covariance `stdDevs`, freshness/staleness/ambiguity gating, map reset triggers)
+- **Custom Daedalus / ML / depth ports**, live parameters, and triggers
+- **IMU (`zeroYaw`), LED Ring animations (`playAnimation`), and Lemnos sensors telemetry**
+- **Live `helios-sim` physics simulation** and **offline deterministic unit tests (`useSimulated()`)**
+
 ## Vendordep
 
 - **2027 (WPILib SystemCore `linuxarm64` + desktop sim):** `vendordeps/PDLib-2027.json`

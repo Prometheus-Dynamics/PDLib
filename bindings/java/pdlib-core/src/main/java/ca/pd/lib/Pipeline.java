@@ -2,6 +2,7 @@
 package ca.pd.lib;
 
 import ca.pd.lib.internal.PdlibNative;
+import java.util.List;
 
 /** First-class handle to any named Daedalus pipeline on a target board. */
 public final class Pipeline implements AutoCloseable {
@@ -25,6 +26,18 @@ public final class Pipeline implements AutoCloseable {
 
     public PortSignal output(String port) {
         return new PortSignal(handle, port);
+    }
+
+    public List<TagDetection> aprilTags() {
+        return TagDetection.unpack(PdlibNative.pipelineTags(handle));
+    }
+
+    public List<TagDetection> aprilTagsOn(String port) {
+        return TagDetection.unpack(PdlibNative.pipelineTagsOn(handle, port));
+    }
+
+    public boolean hasTag(int id) {
+        return PdlibNative.pipelineHasTag(handle, id);
     }
 
     public String portsJson() {

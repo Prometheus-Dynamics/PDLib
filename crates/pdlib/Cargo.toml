@@ -32,5 +32,9 @@ path = "../../examples/rust/live_smoke.rs"
 name = "sim_camera"
 path = "../../examples/rust/sim_camera.rs"
 
+[[example]]
+name = "apriltag_and_localization"
+path = "../../examples/rust/apriltag_and_localization.rs"
+
 [lints]
 workspace = true

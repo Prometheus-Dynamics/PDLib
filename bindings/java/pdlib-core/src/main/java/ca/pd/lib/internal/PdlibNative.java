@@ -115,6 +115,7 @@ public final class PdlibNative {
     public static native long razePipeline(long handle, String name);
     public static native int razePose(long handle, double[] outDoubles, long[] outLongs);
     public static native int razePoseDirect(long handle, ByteBuffer outBuf);
+    public static native double[] razeTags(long handle);
     public static native boolean razeHasTag(long handle, int tagId);
     public static native int razeSwitchPipeline(long handle, String name);
     public static native int razeSetMount(
@@ -128,6 +129,9 @@ public final class PdlibNative {
     public static native int pipelinePoseDirect(long handle, ByteBuffer outBuf);
     public static native int pipelinePoseOn(long handle, String port, double[] outDoubles, long[] outLongs);
     public static native int pipelinePoseOnDirect(long handle, ByteBuffer portUtf8, ByteBuffer outBuf);
+    public static native double[] pipelineTags(long handle);
+    public static native double[] pipelineTagsOn(long handle, String port);
+    public static native boolean pipelineHasTag(long handle, int tagId);
     public static native String pipelineOutputJson(
         long handle, String port, double[] outDoubles, long[] outLongs
     );
@@ -176,6 +180,9 @@ public final class PdlibNative {
     );
     public static native int simInjectPortJson(
         String target, String pipeline, String port, String valueJson, long timestampNs
+    );
+    public static native int simInjectTags(
+        String target, String pipeline, double[] packedTags, long timestampNs
     );
     public static native int simInjectImu(
         String target,
