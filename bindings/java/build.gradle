@@ -4,14 +4,19 @@ allprojects {
     version = findProperty('pdlibVersion') ?: '2027.0.0'
 
     repositories {
-        mavenCentral()
+        maven {
+            name = 'WPILibDev'
+            url = uri('https://frcmaven.wpi.edu/artifactory/development/')
+        }
         maven {
             name = 'WPILib'
             url = uri('https://frcmaven.wpi.edu/artifactory/release/')
         }
-        maven {
-            name = 'WPILibDev'
-            url = uri('https://frcmaven.wpi.edu/artifactory/development/')
+        mavenCentral {
+            content {
+                excludeGroupByRegex 'org\\.wpilib(\\..*)?'
+                excludeGroupByRegex 'edu\\.wpi(\\..*)?'
+            }
         }
     }
 }

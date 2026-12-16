@@ -1648,14 +1648,19 @@ allprojects {{
     version = findProperty('pdlibVersion') ?: '{PACKAGE_VERSION}'
 
     repositories {{
-        mavenCentral()
+        maven {{
+            name = 'WPILibDev'
+            url = uri('https://frcmaven.wpi.edu/artifactory/development/')
+        }}
         maven {{
             name = 'WPILib'
             url = uri('https://frcmaven.wpi.edu/artifactory/release/')
         }}
-        maven {{
-            name = 'WPILibDev'
-            url = uri('https://frcmaven.wpi.edu/artifactory/development/')
+        mavenCentral {{
+            content {{
+                excludeGroupByRegex 'org\\.wpilib(\\..*)?'
+                excludeGroupByRegex 'edu\\.wpi(\\..*)?'
+            }}
         }}
     }}
 }}
