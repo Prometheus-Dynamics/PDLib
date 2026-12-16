@@ -1,0 +1,728 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - "ci/release-dryrun"
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional version override (e.g. 2027.0.0-dev or 2027.0.0). Blank derives <crate-ver>-dev.<commits>+<sha> on branches."
+        required: false
+        default: ""
+        type: string
+      publish:
+        description: "Publish GitHub Release (and Maven if secrets configured). Always true on v* tags."
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: "Mark GitHub Release as prerelease (on v* tags, auto-detected from '-' in tag)."
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Version & Metadata
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      safe_version: ${{ steps.meta.outputs.safe_version }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      should_publish: ${{ steps.meta.outputs.should_publish }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      rust_pin: ${{ steps.meta.outputs.rust_pin }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Compute version, tag, and publish flags
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PUBLISH: ${{ inputs.publish }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          rust_pin="$(sed -n 's/^channel = "\(.*\)"\r*$/\1/p' rust-toolchain.toml)"
+          crate_ver="$(awk '
+            /^\[workspace\.package\]/ { in_ws=1; next }
+            /^\[/ { in_ws=0 }
+            in_ws && /^version[[:space:]]*=/ {
+              gsub(/.*=[[:space:]]*"/, "");
+              gsub(/".*/, "");
+              print;
+              exit;
+            }
+          ' Cargo.toml)"
+          base_ver="${crate_ver%-dev}"
+
+          is_tag=false
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            is_tag=true
+          fi
+
+          if [[ -n "${INPUT_VERSION:-}" ]]; then
+            version="${INPUT_VERSION#v}"
+          elif [[ "$is_tag" == "true" ]]; then
+            version="${GITHUB_REF_NAME#v}"
+          else
+            commit_count="$(git rev-list --count HEAD)"
+            short_sha="$(git rev-parse --short=7 HEAD)"
+            version="${base_ver}-dev.${commit_count}+${short_sha}"
+          fi
+
+          # Filename / Maven-safe version (replace '+' build metadata separator with '.')
+          safe_version="${version//+/.}"
+
+          if [[ "$is_tag" == "true" ]]; then
+            tag_name="${GITHUB_REF_NAME}"
+            should_publish="true"
+            if [[ "$tag_name" == *-* ]]; then
+              is_prerelease="true"
+            else
+              is_prerelease="false"
+            fi
+          else
+            tag_name="v${version}"
+            if [[ "${INPUT_PUBLISH:-false}" == "true" ]]; then
+              should_publish="true"
+            else
+              should_publish="false"
+            fi
+            if [[ "${INPUT_PRERELEASE:-true}" == "true" ]]; then
+              is_prerelease="true"
+            else
+              is_prerelease="false"
+            fi
+          fi
+
+          {
+            echo "version=${version}"
+            echo "safe_version=${safe_version}"
+            echo "tag_name=${tag_name}"
+            echo "should_publish=${should_publish}"
+            echo "is_prerelease=${is_prerelease}"
+            echo "rust_pin=${rust_pin}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release metadata:"
+          echo "  version=${version}"
+          echo "  safe_version=${safe_version}"
+          echo "  tag_name=${tag_name}"
+          echo "  should_publish=${should_publish}"
+          echo "  is_prerelease=${is_prerelease}"
+          echo "  rust_pin=${rust_pin}"
+
+  native-linux:
+    name: Native Linux (x86_64 + ARM64), CMake & Python
+    needs: resolve-meta
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain + aarch64 target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup set profile minimal
+          rustup toolchain install "${{ needs.resolve-meta.outputs.rust_pin }}" \
+            --component rustfmt \
+            --component clippy \
+            --target aarch64-unknown-linux-gnu
+          rustup default "${{ needs.resolve-meta.outputs.rust_pin }}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-linux
+
+      - name: Install aarch64 cross-compiler, CMake, and zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            gcc-aarch64-linux-gnu libc6-dev-arm64-cross cmake zip
+
+      - name: Build release libpdlib.so (linuxx86-64 & linuxarm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p pdlib-ffi
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER="$PWD/scripts/aarch64-linker.sh" \
+            cargo build --release -p pdlib-ffi --target aarch64-unknown-linux-gnu
+          ls -lh target/release/libpdlib.so target/aarch64-unknown-linux-gnu/release/libpdlib.so
+          file target/release/libpdlib.so target/aarch64-unknown-linux-gnu/release/libpdlib.so
+
+      - name: Run C11, C++20, CMake, and Python smoke checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/smoke
+
+          gcc -std=c11 -Wall -Wextra -Werror \
+            -Ibindings/c/include \
+            examples/c/smoke.c \
+            -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lpdlib -lm \
+            -o target/smoke/c_smoke
+          ./target/smoke/c_smoke
+
+          g++ -std=c++20 -Wall -Wextra -Werror \
+            -Ibindings/cpp/include -Ibindings/c/include \
+            examples/cpp/smoke.cpp \
+            -Ltarget/release -Wl,-rpath,"$PWD/target/release" -lpdlib -lm \
+            -o target/smoke/cpp_smoke
+          ./target/smoke/cpp_smoke
+
+          cmake -S bindings/cpp -B target/smoke/cmake-pkg-build \
+            -DCMAKE_INSTALL_PREFIX="$PWD/target/smoke/cmake-pkg-install" \
+            -DPDLIB_LIB_DIR="$PWD/target/release"
+          cmake --install target/smoke/cmake-pkg-build
+
+          mkdir -p target/smoke/cmake-consumer-src
+          cat > target/smoke/cmake-consumer-src/CMakeLists.txt <<'EOF'
+          cmake_minimum_required(VERSION 3.20)
+          project(pdlib_consumer LANGUAGES CXX)
+          find_package(PDLib REQUIRED)
+          add_executable(consumer_smoke "${SMOKE_CPP}")
+          target_link_libraries(consumer_smoke PRIVATE PDLib::pdlib)
+          EOF
+          cmake -S target/smoke/cmake-consumer-src -B target/smoke/cmake-consumer-build \
+            -DCMAKE_PREFIX_PATH="$PWD/target/smoke/cmake-pkg-install" \
+            -DSMOKE_CPP="$PWD/examples/cpp/smoke.cpp" \
+            -DCMAKE_BUILD_RPATH="$PWD/target/release"
+          cmake --build target/smoke/cmake-consumer-build
+          ./target/smoke/cmake-consumer-build/consumer_smoke
+
+          PYTHONPATH="$PWD/bindings/python" PDLIB_LIB_PATH="$PWD/target/release/libpdlib.so" \
+            python3 examples/python/smoke.py
+          python3 -m py_compile examples/frc/python/robot_vision_example.py
+          python3 -m py_compile examples/frc/python/sim_camera_example.py
+
+      - name: Package Linux natives, headers zip, CMake bundle, and Python package
+        shell: bash
+        env:
+          SAFE_VERSION: ${{ needs.resolve-meta.outputs.safe_version }}
+        run: |
+          set -euo pipefail
+          DIST="$PWD/dist/native-linux"
+          mkdir -p "$DIST/linuxx86-64" "$DIST/linuxarm64" "$DIST/packages"
+
+          cp target/release/libpdlib.so "$DIST/linuxx86-64/libpdlib.so"
+          cp target/aarch64-unknown-linux-gnu/release/libpdlib.so "$DIST/linuxarm64/libpdlib.so"
+
+          # WPILib pdlib-cpp headers zip (flat include root: pdlib.h, pdlib/pdlib.hpp, pdlib/wpilib_geom.hpp)
+          HDR_STAGE="$PWD/target/smoke/headers-stage"
+          rm -rf "$HDR_STAGE" && mkdir -p "$HDR_STAGE"
+          cp -r bindings/c/include/* "$HDR_STAGE/"
+          cp -r bindings/cpp/include/* "$HDR_STAGE/"
+          (cd "$HDR_STAGE" && zip -r -9 "$DIST/packages/pdlib-cpp-${SAFE_VERSION}-headers.zip" .)
+
+          # Standalone CMake + Linux dual-arch native tarball
+          CMAKE_BUNDLE="$PWD/target/smoke/cmake-bundle/pdlib-${SAFE_VERSION}"
+          rm -rf "$PWD/target/smoke/cmake-bundle" && mkdir -p "$CMAKE_BUNDLE/lib/linuxx86-64" "$CMAKE_BUNDLE/lib/linuxarm64"
+          cp -r target/smoke/cmake-pkg-install/* "$CMAKE_BUNDLE/"
+          cp target/release/libpdlib.so "$CMAKE_BUNDLE/lib/linuxx86-64/libpdlib.so"
+          cp target/aarch64-unknown-linux-gnu/release/libpdlib.so "$CMAKE_BUNDLE/lib/linuxarm64/libpdlib.so"
+          tar -czf "$DIST/packages/pdlib-cmake-${SAFE_VERSION}-linux.tar.gz" \
+            -C "$PWD/target/smoke/cmake-bundle" "pdlib-${SAFE_VERSION}"
+
+          # Python source package tarball with PEP 440 normalized version
+          PY_STAGE="$PWD/target/smoke/python-stage/pdlib-${SAFE_VERSION}"
+          rm -rf "$PWD/target/smoke/python-stage" && mkdir -p "$PY_STAGE"
+          cp -r bindings/python/* "$PY_STAGE/"
+          cp README.md "$PY_STAGE/README.md"
+          if [[ -f LICENSE ]]; then cp LICENSE "$PY_STAGE/LICENSE"; fi
+          python3 - "$PY_STAGE/pyproject.toml" "$SAFE_VERSION" <<'PY'
+          import pathlib, re, sys
+          pyproject = pathlib.Path(sys.argv[1])
+          raw = sys.argv[2]
+          m = re.match(r"^(\d+\.\d+\.\d+)(?:[-.]dev\.?(\d+))?", raw)
+          if m:
+              pep440 = f"{m.group(1)}.dev{m.group(2)}" if m.group(2) else (f"{m.group(1)}.dev0" if "dev" in raw else m.group(1))
+          else:
+              pep440 = "0.1.0.dev0"
+          text = pyproject.read_text()
+          text = re.sub(r'^version = ".*"$', f'version = "{pep440}"', text, flags=re.MULTILINE)
+          pyproject.write_text(text)
+          print(f"Python pyproject.toml version set to {pep440} (from {raw})")
+          PY
+          tar -czf "$DIST/packages/pdlib-python-${SAFE_VERSION}.tar.gz" \
+            -C "$PWD/target/smoke/python-stage" "pdlib-${SAFE_VERSION}"
+
+          ls -lh "$DIST/linuxx86-64" "$DIST/linuxarm64" "$DIST/packages"
+
+      - name: Upload native-linux artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-linux
+          path: dist/native-linux
+          if-no-files-found: error
+
+  native-macos:
+    name: Native macOS (osxuniversal)
+    needs: resolve-meta
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain + Apple Silicon & x86_64 targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup set profile minimal
+          rustup toolchain install "${{ needs.resolve-meta.outputs.rust_pin }}" \
+            --target aarch64-apple-darwin \
+            --target x86_64-apple-darwin
+          rustup default "${{ needs.resolve-meta.outputs.rust_pin }}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-macos
+
+      - name: Build universal libpdlib.dylib (aarch64 + x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p pdlib-ffi --target aarch64-apple-darwin
+          cargo build --release -p pdlib-ffi --target x86_64-apple-darwin
+
+          mkdir -p dist/native-macos/osxuniversal
+          lipo -create \
+            target/aarch64-apple-darwin/release/libpdlib.dylib \
+            target/x86_64-apple-darwin/release/libpdlib.dylib \
+            -output dist/native-macos/osxuniversal/libpdlib.dylib
+          install_name_tool -id @rpath/libpdlib.dylib dist/native-macos/osxuniversal/libpdlib.dylib
+
+          lipo -info dist/native-macos/osxuniversal/libpdlib.dylib
+          file dist/native-macos/osxuniversal/libpdlib.dylib
+          ls -lh dist/native-macos/osxuniversal/libpdlib.dylib
+
+      - name: Run Python ctypes load & smoke check on osxuniversal
+        shell: bash
+        run: |
+          set -euo pipefail
+          PYTHONPATH="$PWD/bindings/python" \
+            PDLIB_LIB_PATH="$PWD/dist/native-macos/osxuniversal/libpdlib.dylib" \
+            python3 examples/python/smoke.py
+
+      - name: Upload native-macos artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-macos
+          path: dist/native-macos
+          if-no-files-found: error
+
+  native-windows:
+    name: Native Windows (windowsx86-64)
+    needs: resolve-meta
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install pinned Rust toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup set profile minimal
+          rustup toolchain install "${{ needs.resolve-meta.outputs.rust_pin }}"
+          rustup default "${{ needs.resolve-meta.outputs.rust_pin }}"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-windows
+
+      - name: Build release pdlib.dll + pdlib.dll.lib
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release -p pdlib-ffi
+          mkdir -p dist/native-windows/windowsx86-64
+          cp target/release/pdlib.dll dist/native-windows/windowsx86-64/pdlib.dll
+          cp target/release/pdlib.dll.lib dist/native-windows/windowsx86-64/pdlib.dll.lib
+          cp target/release/pdlib.dll.lib dist/native-windows/windowsx86-64/pdlib.lib
+          ls -lh dist/native-windows/windowsx86-64
+
+      - name: Run Python ctypes load & smoke check on windowsx86-64
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY="$(command -v python3 || command -v python)"
+          PYTHONPATH="$(cygpath -w "$PWD/bindings/python")" \
+            PDLIB_LIB_PATH="$(cygpath -w "$PWD/dist/native-windows/windowsx86-64/pdlib.dll")" \
+            "$PY" examples/python/smoke.py
+
+      - name: Upload native-windows artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: native-windows
+          path: dist/native-windows
+          if-no-files-found: error
+
+  java-maven:
+    name: Java Multi-Platform JARs & WPILib Maven Repo
+    needs: [resolve-meta, native-linux, native-macos, native-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.9.3
+
+      - name: Install zip
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends zip
+
+      - name: Download native artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: staged-natives
+
+      - name: Stage multi-platform natives into pdlib-core resources and build Gradle JARs
+        shell: bash
+        env:
+          MAVEN_VER: ${{ needs.resolve-meta.outputs.safe_version }}
+        run: |
+          set -euo pipefail
+          RES="bindings/java/pdlib-core/src/main/resources/native"
+          mkdir -p "$RES/linuxx86-64" "$RES/linuxarm64" "$RES/osxuniversal" "$RES/windowsx86-64"
+
+          cp staged-natives/native-linux/linuxx86-64/libpdlib.so "$RES/linuxx86-64/libpdlib.so"
+          cp staged-natives/native-linux/linuxarm64/libpdlib.so "$RES/linuxarm64/libpdlib.so"
+          cp staged-natives/native-macos/osxuniversal/libpdlib.dylib "$RES/osxuniversal/libpdlib.dylib"
+          cp staged-natives/native-windows/windowsx86-64/pdlib.dll "$RES/windowsx86-64/pdlib.dll"
+
+          gradle --no-daemon -p bindings/java -PpdlibVersion="${MAVEN_VER}" \
+            :pdlib-core:jar :pdlib-wpilib:jar
+
+          echo "Bundled natives in pdlib-core.jar:"
+          jar tf bindings/java/pdlib-core/build/libs/pdlib-core.jar | grep '^native/'
+          ls -lh bindings/java/pdlib-core/build/libs/pdlib-core.jar \
+                 bindings/java/pdlib-wpilib/build/libs/pdlib-wpilib.jar
+
+      - name: Run Java SmokeTest against assembled multi-platform JAR
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build/java-smoke
+          javac --release 17 \
+            -cp bindings/java/pdlib-core/build/libs/pdlib-core.jar \
+            -d build/java-smoke \
+            examples/java/SmokeTest.java
+          java -cp "bindings/java/pdlib-core/build/libs/pdlib-core.jar:build/java-smoke" SmokeTest
+
+      - name: Assemble WPILib Maven repo, release PDLib-2027.json, and standalone JARs
+        shell: bash
+        env:
+          MAVEN_VER: ${{ needs.resolve-meta.outputs.safe_version }}
+        run: |
+          set -euo pipefail
+          DIST="$PWD/dist/java-maven"
+          REPO="$PWD/build/maven-repo"
+          BASE="$REPO/ca/pd/lib"
+          rm -rf "$DIST" "$REPO" "$PWD/build/zip-stage"
+          mkdir -p "$DIST" \
+            "$BASE/pdlib-core-java/${MAVEN_VER}" \
+            "$BASE/pdlib-wpilib-java/${MAVEN_VER}" \
+            "$BASE/pdlib-native/${MAVEN_VER}" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}"
+
+          CORE_JAR="bindings/java/pdlib-core/build/libs/pdlib-core.jar"
+          WPILIB_JAR="bindings/java/pdlib-wpilib/build/libs/pdlib-wpilib.jar"
+
+          # Standalone JARs
+          cp "$CORE_JAR" "$DIST/pdlib-core-${MAVEN_VER}.jar"
+          cp "$WPILIB_JAR" "$DIST/pdlib-wpilib-${MAVEN_VER}.jar"
+
+          # Maven Java artifacts
+          cp "$CORE_JAR" "$BASE/pdlib-core-java/${MAVEN_VER}/pdlib-core-java-${MAVEN_VER}.jar"
+          cp "$WPILIB_JAR" "$BASE/pdlib-wpilib-java/${MAVEN_VER}/pdlib-wpilib-java-${MAVEN_VER}.jar"
+
+          # Helper to build WPILib NativeUtils platform zip (<os>/<arch>/shared/<files>)
+          make_platform_zip() {
+            local platform="$1"
+            local subpath="$2"
+            local out_zip="$3"
+            shift 3
+            local stage="$PWD/build/zip-stage/${platform}"
+            rm -rf "$stage" && mkdir -p "$stage/${subpath}"
+            for f in "$@"; do
+              cp "$f" "$stage/${subpath}/"
+            done
+            (cd "$stage" && zip -r -9 "$out_zip" .)
+          }
+
+          # Maven JNI native zips (pdlib-native) + C++ binary zips (pdlib-cpp)
+          make_platform_zip linuxarm64 "linux/arm64/shared" \
+            "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxarm64.zip" \
+            staged-natives/native-linux/linuxarm64/libpdlib.so
+          make_platform_zip linuxx86-64 "linux/x86-64/shared" \
+            "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxx86-64.zip" \
+            staged-natives/native-linux/linuxx86-64/libpdlib.so
+          make_platform_zip osxuniversal "osx/universal/shared" \
+            "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-osxuniversal.zip" \
+            staged-natives/native-macos/osxuniversal/libpdlib.dylib
+          make_platform_zip windowsx86-64 "windows/x86-64/shared" \
+            "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-windowsx86-64.zip" \
+            staged-natives/native-windows/windowsx86-64/pdlib.dll
+
+          cp "staged-natives/native-linux/packages/pdlib-cpp-${MAVEN_VER}-headers.zip" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-headers.zip"
+          cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxarm64.zip" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-linuxarm64.zip"
+          cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxx86-64.zip" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-linuxx86-64.zip"
+          cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-osxuniversal.zip" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-osxuniversal.zip"
+          make_platform_zip windowsx86-64-cpp "windows/x86-64/shared" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-windowsx86-64.zip" \
+            staged-natives/native-windows/windowsx86-64/pdlib.dll \
+            staged-natives/native-windows/windowsx86-64/pdlib.lib \
+            staged-natives/native-windows/windowsx86-64/pdlib.dll.lib
+
+          # POMs + maven-metadata.xml + checksums (.md5, .sha1, .sha256)
+          python3 - "$BASE" "$MAVEN_VER" <<'PY'
+          import datetime, hashlib, pathlib, sys
+
+          base = pathlib.Path(sys.argv[1])
+          ver = sys.argv[2]
+          ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d%H%M%S")
+
+          poms = {
+              "pdlib-core-java": f"""<?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ca.pd.lib</groupId>
+            <artifactId>pdlib-core-java</artifactId>
+            <version>{ver}</version>
+            <packaging>jar</packaging>
+            <name>PDLib Core Java</name>
+          </project>
+          """,
+              "pdlib-wpilib-java": f"""<?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ca.pd.lib</groupId>
+            <artifactId>pdlib-wpilib-java</artifactId>
+            <version>{ver}</version>
+            <packaging>jar</packaging>
+            <name>PDLib WPILib Geometry Java</name>
+            <dependencies>
+              <dependency>
+                <groupId>ca.pd.lib</groupId>
+                <artifactId>pdlib-core-java</artifactId>
+                <version>{ver}</version>
+                <scope>compile</scope>
+              </dependency>
+            </dependencies>
+          </project>
+          """,
+              "pdlib-native": f"""<?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ca.pd.lib</groupId>
+            <artifactId>pdlib-native</artifactId>
+            <version>{ver}</version>
+            <packaging>pom</packaging>
+            <name>PDLib Native JNI Libraries</name>
+          </project>
+          """,
+              "pdlib-cpp": f"""<?xml version="1.0" encoding="UTF-8"?>
+          <project xmlns="http://maven.apache.org/POM/4.0.0"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+            <modelVersion>4.0.0</modelVersion>
+            <groupId>ca.pd.lib</groupId>
+            <artifactId>pdlib-cpp</artifactId>
+            <version>{ver}</version>
+            <packaging>pom</packaging>
+            <name>PDLib C/C++ Headers and Native Libraries</name>
+          </project>
+          """,
+          }
+
+          for art, pom_xml in poms.items():
+              art_dir = base / art
+              ver_dir = art_dir / ver
+              (ver_dir / f"{art}-{ver}.pom").write_text(pom_xml)
+              meta_xml = f"""<?xml version="1.0" encoding="UTF-8"?>
+          <metadata>
+            <groupId>ca.pd.lib</groupId>
+            <artifactId>{art}</artifactId>
+            <versioning>
+              <latest>{ver}</latest>
+              <release>{ver}</release>
+              <versions>
+                <version>{ver}</version>
+              </versions>
+              <lastUpdated>{ts}</lastUpdated>
+            </versioning>
+          </metadata>
+          """
+              (art_dir / "maven-metadata.xml").write_text(meta_xml)
+
+          for p in sorted(base.rglob("*")):
+              if not p.is_file():
+                  continue
+              if p.suffix in {".md5", ".sha1", ".sha256"}:
+                  continue
+              data = p.read_bytes()
+              for algo in ("md5", "sha1", "sha256"):
+                  digest = hashlib.new(algo, data).hexdigest()
+                  p.with_name(f"{p.name}.{algo}").write_text(digest)
+          PY
+
+          # Zip complete Maven repository layout
+          (cd "$REPO" && zip -r -9 "$DIST/pdlib-maven-${MAVEN_VER}.zip" ca)
+
+          # Update release copy of vendordeps/PDLib-2027.json to MAVEN_VER
+          python3 - vendordeps/PDLib-2027.json "$DIST/PDLib-2027.json" "$MAVEN_VER" <<'PY'
+          import json, pathlib, sys
+          src, dst, ver = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+          data = json.loads(src.read_text())
+          data["version"] = ver
+          for section in ("javaDependencies", "jniDependencies", "cppDependencies"):
+              for dep in data.get(section, []):
+                  dep["version"] = ver
+          dst.write_text(json.dumps(data, indent=2) + "\n")
+          print(f"Updated release {dst.name} version -> {ver}")
+          PY
+
+          (cd "$DIST" && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          cat "$DIST/SHA256SUMS.txt"
+
+      - name: Upload java-maven artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: java-maven
+          path: dist/java-maven
+          if-no-files-found: error
+
+  publish:
+    name: Assemble Release Bundle & Publish
+    needs: [resolve-meta, native-linux, native-macos, native-windows, java-maven]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download all build artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Assemble unified pdlib-release-bundle and SHA256SUMS.txt
+        shell: bash
+        env:
+          SAFE_VERSION: ${{ needs.resolve-meta.outputs.safe_version }}
+        run: |
+          set -euo pipefail
+          BUNDLE="$PWD/pdlib-release-bundle"
+          rm -rf "$BUNDLE" && mkdir -p "$BUNDLE"
+
+          cp "artifacts/java-maven/PDLib-2027.json" "$BUNDLE/PDLib-2027.json"
+          cp "artifacts/java-maven/pdlib-maven-${SAFE_VERSION}.zip" "$BUNDLE/"
+          cp "artifacts/java-maven/pdlib-core-${SAFE_VERSION}.jar" "$BUNDLE/"
+          cp "artifacts/java-maven/pdlib-wpilib-${SAFE_VERSION}.jar" "$BUNDLE/"
+
+          cp "artifacts/native-linux/packages/pdlib-cpp-${SAFE_VERSION}-headers.zip" "$BUNDLE/"
+          cp "artifacts/native-linux/packages/pdlib-cmake-${SAFE_VERSION}-linux.tar.gz" "$BUNDLE/"
+          cp "artifacts/native-linux/packages/pdlib-python-${SAFE_VERSION}.tar.gz" "$BUNDLE/"
+
+          cp "artifacts/native-linux/linuxx86-64/libpdlib.so" "$BUNDLE/libpdlib-${SAFE_VERSION}-linuxx86-64.so"
+          cp "artifacts/native-linux/linuxarm64/libpdlib.so" "$BUNDLE/libpdlib-${SAFE_VERSION}-linuxarm64.so"
+          cp "artifacts/native-macos/osxuniversal/libpdlib.dylib" "$BUNDLE/libpdlib-${SAFE_VERSION}-osxuniversal.dylib"
+          cp "artifacts/native-windows/windowsx86-64/pdlib.dll" "$BUNDLE/pdlib-${SAFE_VERSION}-windowsx86-64.dll"
+          cp "artifacts/native-windows/windowsx86-64/pdlib.dll.lib" "$BUNDLE/pdlib-${SAFE_VERSION}-windowsx86-64.dll.lib"
+
+          (cd "$BUNDLE" && sha256sum * | sort -k2 > SHA256SUMS.txt)
+          ls -lh "$BUNDLE"
+          cat "$BUNDLE/SHA256SUMS.txt"
+
+      - name: Upload pdlib-release-bundle workflow artifact (always, including dev dry-runs)
+        uses: actions/upload-artifact@v7
+        with:
+          name: pdlib-release-bundle
+          path: pdlib-release-bundle
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Optional Maven repository publish (when publishing and secrets are configured)
+        if: needs.resolve-meta.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          SAFE_VERSION: ${{ needs.resolve-meta.outputs.safe_version }}
+          MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
+          MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
+          MAVEN_URL: ${{ vars.MAVEN_URL || 'https://maven.prometheusdynamics.ca/releases' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${MAVEN_USERNAME:-}" || -z "${MAVEN_PASSWORD:-}" ]]; then
+            echo "Skipping Maven publish: MAVEN_USERNAME / MAVEN_PASSWORD secrets not configured."
+            exit 0
+          fi
+          STAGE="$PWD/maven-upload"
+          rm -rf "$STAGE" && mkdir -p "$STAGE"
+          python3 -m zipfile -e "pdlib-release-bundle/pdlib-maven-${SAFE_VERSION}.zip" "$STAGE"
+          base_url="${MAVEN_URL%/}"
+          while IFS= read -r -d '' file; do
+            rel="${file#${STAGE}/}"
+            echo "Uploading ${rel} -> ${base_url}/${rel}"
+            curl --fail --silent --show-error \
+              -u "${MAVEN_USERNAME}:${MAVEN_PASSWORD}" \
+              -T "$file" "${base_url}/${rel}"
+          done < <(find "$STAGE" -type f -print0 | sort -z)
+
+      - name: Publish GitHub Release
+        if: needs.resolve-meta.outputs.should_publish == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.resolve-meta.outputs.tag_name }}
+          VERSION: ${{ needs.resolve-meta.outputs.version }}
+          IS_PRERELEASE: ${{ needs.resolve-meta.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+          args=(
+            "$TAG_NAME"
+            pdlib-release-bundle/*
+            --title "PDLib ${VERSION}"
+            --generate-notes
+            --verify-tag
+          )
+          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+            # On workflow_dispatch publish, allow creating the tag at the current commit
+            args=(
+              "$TAG_NAME"
+              pdlib-release-bundle/*
+              --title "PDLib ${VERSION}"
+              --generate-notes
+              --target "${GITHUB_SHA}"
+            )
+          fi
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            args+=(--prerelease)
+          fi
+          gh release create "${args[@]}"

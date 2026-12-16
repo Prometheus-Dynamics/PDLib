@@ -1,0 +1,53 @@
+[workspace]
+members = [
+    "crates/pdlib",
+    "crates/pdlib-ffi",
+    "crates/pdlib-gen",
+]
+resolver = "3"
+
+[workspace.package]
+edition = "2024"
+version = "2027.0.0"
+license = "GPL-2.0-or-later"
+rust-version = "1.100.1"
+repository = "https://github.com/Prometheus-Dynamics/PDLib"
+
+[workspace.dependencies]
+orion = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "b1a557bcfec8df6e3cb6b657954a44a1a88ace06", default-features = false, features = ["topics", "actions", "provider"] }
+orion-msg-topics = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "b1a557bcfec8df6e3cb6b657954a44a1a88ace06" }
+orion-wire = { git = "https://github.com/Prometheus-Dynamics/Orion.git", rev = "b1a557bcfec8df6e3cb6b657954a44a1a88ace06" }
+ed25519-dalek = { version = "3.0.0", default-features = false }
+ruzstd = "0.9.1"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.157"
+sha2 = "0.11.3"
+tar = { version = "0.4.46", default-features = false }
+thiserror = "2.0.21"
+tracing = { version = "0.1.44", features = ["release_max_level_warn"] }
+jni-sys = "0.4.1"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unsafe_op_in_unsafe_fn = "deny"
+unused_lifetimes = "deny"
+unused_attributes = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+dbg_macro = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "unwind"
+strip = true

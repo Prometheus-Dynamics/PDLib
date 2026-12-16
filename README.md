@@ -1,80 +1,97 @@
 # PDLib
 
- ```
- https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/main/vendordeps/PDLib-2026.json
- ```
+Client library for the Prometheus Dynamics ecosystem (**HeliOS Raze**, **HeliOS ESP32**, **2027 WPILib SystemCore**, **roboRIO**, and any **`lemnos.*`** hardware over **Orion**).
 
-## Vendordeps
-Vendordeps live in `vendordeps/`:
-- `vendordeps/PDLib-2026.json`
+One pure Rust core (`crates/pdlib`) feeds a flat, versioned C ABI + embedded JNI shared library (`libpdlib.so` / `crates/pdlib-ffi`) and a single-spec code generator (`crates/pdlib-gen`) emitting **C11**, **C++20**, **Java**, and **Python** bindings.
 
-## Modules
-- `pdlib-core`: shared utilities (currently just Jackson helpers).
-- `pdlib-helios`: HeliOS integration: streams/pipelines/localization + NT4 + WebSockets + WPILib helpers.
-- `pdlib-examples`: runnable examples for HeliOS usage.
-- `pdlib-test`: live integration tests for read-only HeliOS API flow.
+## Design Principles
 
-## HeliOS
-- Entry point: `ca.pd.lib.helios.HeliOS`
-- This repo now exposes a read-only API surface only (no write/set/mutate endpoints).
-- Device read section: `cam.device()` (`HeliosDeviceReadApi`)
-- Peripheral read section: `cam.peripherals()` (`cam.peripherials()` alias kept)
-- Stream flow: `cam.streams()`, `cam.stream(uuid|alias|hardwareId)`
-- Localization flow: `cam.localizations()`, `cam.localization(profileId|name)`, `cam.localization()`
-- Pipeline flow: `cam.pipelines()`, `cam.pipeline(uuid|name|alias)`
-- NT4 discovery: `ca.pd.lib.helios.nt4.HeliosNt4Device`
-- WebSocket outputs: `ca.pd.lib.helios.ws.HeliosStreamOutputsSocket` (connect to `/v1/ws/streams/{id}/outputs`)
-- WebSocket metrics: `ca.pd.lib.helios.ws.HeliosStreamMetricsSocket` (connect to `/v1/ws/streams/{id}/metrics`)
+- **Zero required `connect()` ceremony.** A lazy process-global Orion runtime starts automatically when you construct any device or pipeline. On SystemCore (`linuxarm64`), it auto-detects `/run/orion/orion.sock` for zero-copy SHM rings with event-driven Linux doorbell wakeups (microsecond latency, zero polling); on desktop/roboRIO it connects over `orion+tcp://`.
+- **Connect by any identifier.** Pass an IP (`"172.31.209.217"`), host:port (`"127.0.0.1:9210/esp32-p4"`), controller passthrough (`"orion+tcp://172.27.0.1/raze-front"`), mDNS hostname (`"raze-front.local"`), board ID (`"helios-raze-a317bcbee5226d57"`), or friendly name (`"raze-front"`, `"systemcore"`, `"lemnos.power"`). Sessions are pooled per endpoint.
+- **First-class arbitrary & multiple pipelines.** Bind explicit `(target, pipeline_name)` handles (`raze.pipeline("reef-loc")`, `Pipeline::new("172.31.209.217", "algae-detector")`) with generic typed Daedalus output ports (`output("centroid_x")`, `ports()`, `output("depth")`, `output("ml")`, `output("features")`), graph triggers (`trigger("trigger.mapping.reset", true)`), and typed views (`pose()` with Eidos 6×6 `covariance` → SI `std_devs`, `pose_on("port")`, `april_tags()`, `april_tags_on("port")`).
+- **On-device LED animations & queue.** Drive native Lemnos `look` patterns (`solid`, `breathe`, `chase`, `blink`), looping HSV rainbow timelines, and HeliOS named LED animation queues (`play_animation`, `release`, `animations`) directly from `LedRing`.
+- **Per-signal chainable `.refresh()` & fail-loud semantics.** Refresh any signal inline (`algaeX.refresh().asDoubleOrThrow()`), inspect `ageSeconds()` / `isFresh(maxAge)` / `hasUpdated()` / `sequence()`, and fail loudly on missing, stale, disconnected, or mismatched signals. Optional `refresh_all` is available for batched 200+ Hz loops.
+- **Managed simulated cameras (`SimCamera::launch`, `ManagedSimCamera`, `SimBundle`) & offline unit-test simulation (`use_simulated()`).** Auto-locate, Ed25519-verify, unpack, and spawn local `helios-sim` `.simbundle` instances on free localhost ports (`SimCamera::launch(...)`, cleanly stopped on `Drop`/`close()`) or connect to an already-running `helios-sim` Orion node (`"127.0.0.1:9210"`, `"sim-cam-1"`). Drive `set_robot_pose` → `sim.robot_pose`, `set_camera_pose` → `sim.camera_pose`, and `set_sensor_config` → `sim.sensor_config` from WPILib/desktop simulation while production `Raze`/`Pipeline` code connects unchanged over Orion; deterministic offline `use_simulated()` remains available for unit tests.
+- **Pure SI + FLU, zero WPILib lock-in.** Core uses meters, radians, seconds, and right-handed FLU (`+X` forward, `+Y` left, `+Z` up) with zero FRC dependencies. Optional thin geometry converters (`PDGeometry`, `pdlib::wpilib`, `pdlib_wpilib`) convert pure value types in both directions — never wrapping `SwerveDrivePoseEstimator` or WPILib subsystems.
 
-## Examples
-Runnable example classes (with `main`) live under:
-- `pdlib-examples/src/main/java/ca/pd/lib/helios/examples/`
+## Quickstart
 
-Category folders:
-- `.../examples/device/`: `HeliosDeviceTelemetryExample`, `HeliosFanExample`, `HeliosLightingExample`
-- `.../examples/streams/`: `HeliosStreamLookupExample`
-- `.../examples/pipelines/`: `HeliosPipelineOutputsExample`, `HeliosPipelinesLookupExample`, `HeliosStreamPipelineExample`
-- `.../examples/localization/`: `HeliosLocalizationProfilesExample`, `HeliosLocalizationSolveExample`
-- `.../examples/vision/`: `HeliosAprilTagDetectionsExample`
-- `.../examples/pose/`: `HeliosSwervePoseEstimatorExample`, `HeliosDifferentialPoseEstimatorExample`
+### Rust
+```rust
+use pdlib::{Imu, Pipeline, Raze};
 
-## Publishing (Local)
-```bash
-./gradlew publishToMavenLocal
+let front = Raze::new("raze-front");
+let reef = front.pipeline("reef-loc");
+let algae = Pipeline::new("172.31.209.217", "algae-detector");
+let imu = Imu::new("systemcore");
+
+let reef_pose = reef.pose();
+let algae_x = algae.output("centroid_x");
+
+if let Ok(est) = reef_pose.refresh().require() {
+    if reef_pose.has_updated() {
+        println!("pose=({:.2}, {:.2}) age={:.3}s", est.pose.x(), est.pose.y(), reef_pose.age_seconds());
+    }
+}
+if let Ok(cx) = algae_x.refresh().require_f64() {
+    println!("algae_x={cx:.1}");
+}
 ```
 
-## Publishing (Online)
-Create a root `.env` file:
-```bash
-MAVEN_ONLINE_URL=https://maven.pdlib.local/PDLib
-MAVEN_ONLINE_USER=<username>
-MAVEN_ONLINE_PASSWORD=<password>
+### Java
+```java
+import ca.pd.lib.*;
+
+Raze front = new Raze("raze-front");
+Pipeline reef = front.pipeline("reef-loc");
+Pipeline algae = new Pipeline("172.31.209.217", "algae-detector");
+
+PoseSignal reefPose = reef.pose();
+PortSignal algaeX = algae.output("centroid_x");
+
+if (reefPose.refresh().hasUpdated() && reefPose.isFresh(0.2)) {
+    PoseEstimate est = reefPose.getOrThrow();
+    // Pass directly to WPILib's SwerveDrivePoseEstimator using PDGeometry.toPose2d(est.pose)
+}
+double cx = algaeX.refresh().asDoubleOrThrow();
 ```
 
-Then run:
-```bash
-./gradlew publishToMavenOnline
+### C++20
+```cpp
+#include <pdlib/pdlib.hpp>
+
+pdlib::Raze front{"raze-front"};
+auto reef = front.pipeline("reef-loc");
+pdlib::Pipeline algae{"172.31.209.217", "algae-detector"};
+
+auto reefPose = reef.Pose();
+auto algaeX = algae.Output("centroid_x");
+
+auto est = reefPose.Refresh().GetOrThrow();
+double cx = algaeX.Refresh().AsDoubleOrThrow();
 ```
 
-Optional overrides:
-- `-PmavenOnlineUrl=...`
-- `-PmavenOnlineUser=...`
-- `-PmavenOnlinePassword=...`
+### Python
+```python
+import pdlib
 
-## Live Tests (`pdlib-test`)
-Run read-only integration tests against a specific target:
-```bash
-./gradlew :pdlib-test:test -Dhelios.it=true -Dhelios.target=172.31.250.1
+front = pdlib.Raze("raze-front")
+reef = front.pipeline("reef-loc")
+algae = pdlib.Pipeline("172.31.209.217", "algae-detector")
+
+reef_pose = reef.pose()
+algae_x = algae.output("centroid_x")
+
+est = reef_pose.refresh().require()
+cx = algae_x.refresh().as_float(strict=True)
 ```
 
-Category folders:
-- `pdlib-test/src/test/java/ca/pd/lib/test/integration/helios/`
-- `pdlib-helios/src/test/java/ca/pd/lib/helios/integration/`
+## Vendordep
 
-Target and timeout can also be set with Gradle properties:
-- `-PheliosTarget=172.31.250.1`
-- `-PheliosTimeoutSec=20`
+- **2027 (WPILib SystemCore `linuxarm64` + desktop sim):** `vendordeps/PDLib-2027.json`
 
-Override versions with:
-- `-PpdlibVersion=2026.0.0`
-- `-PwpilibVersion=2026.+`
+## Verification
+
+```bash
+./scripts/check.sh
+```
