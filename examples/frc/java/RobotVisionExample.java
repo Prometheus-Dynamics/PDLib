@@ -14,7 +14,7 @@ import ca.pd.lib.PoseSignal;
 import ca.pd.lib.Raze;
 import ca.pd.lib.SignalException;
 import ca.pd.lib.wpilib.PDGeometry;
-import org.wpilib.math.VecBuilder;
+import org.wpilib.math.linalg.VecBuilder;
 import org.wpilib.math.estimator.SwerveDrivePoseEstimator;
 
 public final class RobotVisionExample implements AutoCloseable {
