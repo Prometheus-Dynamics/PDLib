@@ -10,12 +10,12 @@ import ca.pd.lib.PoseSignal;
 import ca.pd.lib.Raze;
 import ca.pd.lib.SimCamera;
 import ca.pd.lib.wpilib.PDGeometry;
-import edu.wpi.first.math.VecBuilder;
-import edu.wpi.first.math.estimator.SwerveDrivePoseEstimator;
-import edu.wpi.first.math.geometry.Pose2d;
-import edu.wpi.first.math.geometry.Rotation3d;
-import edu.wpi.first.math.geometry.Transform3d;
-import edu.wpi.first.math.geometry.Translation3d;
+import org.wpilib.math.VecBuilder;
+import org.wpilib.math.estimator.SwerveDrivePoseEstimator;
+import org.wpilib.math.geometry.Pose2d;
+import org.wpilib.math.geometry.Rotation3d;
+import org.wpilib.math.geometry.Transform3d;
+import org.wpilib.math.geometry.Translation3d;
 
 public final class SimCameraExample implements AutoCloseable {
     private static final String SIM_TARGET = "127.0.0.1:9210";

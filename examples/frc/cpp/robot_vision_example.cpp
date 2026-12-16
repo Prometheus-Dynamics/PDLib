@@ -6,8 +6,8 @@
 #include <pdlib/pdlib.hpp>
 #include <pdlib/wpilib_geom.hpp>
 
-#include <frc/estimator/SwerveDrivePoseEstimator.h>
-#include <wpi/array.h>
+#include <wpi/math/estimator/SwerveDrivePoseEstimator.hpp>
+#include <wpi/util/array.hpp>
 
 class RobotVisionExample {
 public:
@@ -15,7 +15,7 @@ public:
 
     // Call from your drivetrain subsystem's Periodic() loop (50-250 Hz).
     template <size_t NumModules>
-    void UpdateVision(frc::SwerveDrivePoseEstimator<NumModules> &poseEstimator) {
+    void UpdateVision(wpi::math::SwerveDrivePoseEstimator<NumModules> &poseEstimator) {
         // 1. Localization pipeline -> feed WPILib SwerveDrivePoseEstimator directly:
         if (m_reefPose.Refresh().HasUpdated() && m_reefPose.IsFresh(0.20)) {
             pdlib::PoseEstimate est = m_reefPose.GetOrThrow();
@@ -24,7 +24,7 @@ public:
                 poseEstimator.AddVisionMeasurement(
                     pdlib::wpilib::to_pose2d(est.pose),
                     pdlib::wpilib::to_timestamp(est),
-                    wpi::array<double, 3>{xyStd, xyStd, 0.26}
+                    wpi::util::array<double, 3>{xyStd, xyStd, 0.26}
                 );
             }
         }

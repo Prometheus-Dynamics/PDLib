@@ -1,18 +1,60 @@
 # PDLib
 
-Client library for the Prometheus Dynamics ecosystem (**HeliOS Raze**, **HeliOS ESP32**, **2027 WPILib SystemCore**, **roboRIO**, and any **`lemnos.*`** hardware over **Orion**).
+Client library for the Prometheus Dynamics ecosystem (**HeliOS Raze**, **HeliOS ESP32**, **2027 WPILib SystemCore**, and any **`lemnos.*`** hardware over **Orion**).
+
+- **Documentation:** [docs.prometheus-dynamics.ca](https://docs.prometheus-dynamics.ca/)
+- **Releases & Offline Archives:** [github.com/Prometheus-Dynamics/PDLib/releases](https://github.com/Prometheus-Dynamics/PDLib/releases)
 
 One pure Rust core (`crates/pdlib`) feeds a flat, versioned C ABI + embedded JNI shared library (`libpdlib.so` / `crates/pdlib-ffi`) and a single-spec code generator (`crates/pdlib-gen`) emitting **C11**, **C++20**, **Java**, and **Python** bindings.
 
+## Installing PDLib
+
+### WPILib 2027 / SystemCore VendorDep (Java & C++20)
+
+In WPILib VS Code:
+1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`)
+2. Run **WPILib: Manage Vendor Libraries** → **Install new libraries (online)**
+3. Paste the online VendorDep URL:
+
+```text
+https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/main/vendordeps/PDLib-2027.json
+```
+
+This adds `vendordeps/PDLib-2027.json` to your robot project and resolves **Java (`pdlib-core-java`, `pdlib-wpilib-java`)**, **JNI (`pdlib-native`)**, and **C++20 (`pdlib-cpp`)** binaries for:
+- `linuxsystemcore` & `linuxarm64` (SystemCore)
+- `linuxx86-64`, `osxuniversal`, and `windowsx86-64` (Desktop Simulation)
+
+Maven repository URL (configured automatically by `PDLib-2027.json`):
+```text
+https://maven.prometheus-dynamics.ca/Prometheus-Dynamics/PDLib
+```
+
+For offline environments, download `PDLib-2027.json` and `pdlib-maven-2027.0.0.zip` from [PDLib Releases](https://github.com/Prometheus-Dynamics/PDLib/releases).
+
+### Python / RobotPy
+Download `pdlib-2027.0.0.tar.gz` (or `pip install` from [PDLib Releases](https://github.com/Prometheus-Dynamics/PDLib/releases)):
+```bash
+pip install pdlib-python-2027.0.0.tar.gz
+```
+
+### Rust
+```toml
+[dependencies]
+pdlib = { git = "https://github.com/Prometheus-Dynamics/PDLib.git", tag = "v2027.0.0" }
+```
+
+### C11 / C++20 (CMake)
+Download `pdlib-cmake-2027.0.0-linux.tar.gz` from [PDLib Releases](https://github.com/Prometheus-Dynamics/PDLib/releases) and link `PDLib::pdlib`.
+
 ## Design Principles
 
-- **Zero required `connect()` ceremony.** A lazy process-global Orion runtime starts automatically when you construct any device or pipeline. On SystemCore (`linuxarm64`), it auto-detects `/run/orion/orion.sock` for zero-copy SHM rings with event-driven Linux doorbell wakeups (microsecond latency, zero polling); on desktop/roboRIO it connects over `orion+tcp://`.
+- **Zero required `connect()` ceremony.** A lazy process-global Orion runtime starts automatically when you construct any device or pipeline. On SystemCore (`linuxarm64`), it auto-detects `/run/orion/orion.sock` for zero-copy SHM rings with event-driven Linux doorbell wakeups (microsecond latency, zero polling); on desktop it connects over `orion+tcp://`.
 - **Connect by any identifier.** Pass an IP (`"172.31.209.217"`), host:port (`"127.0.0.1:9210/esp32-p4"`), controller passthrough (`"orion+tcp://172.27.0.1/raze-front"`), mDNS hostname (`"raze-front.local"`), board ID (`"helios-raze-a317bcbee5226d57"`), or friendly name (`"raze-front"`, `"systemcore"`, `"lemnos.power"`). Sessions are pooled per endpoint.
 - **First-class arbitrary & multiple pipelines.** Bind explicit `(target, pipeline_name)` handles (`raze.pipeline("reef-loc")`, `Pipeline::new("172.31.209.217", "algae-detector")`) with generic typed Daedalus output ports (`output("centroid_x")`, `ports()`, `output("depth")`, `output("ml")`, `output("features")`), graph triggers (`trigger("trigger.mapping.reset", true)`), and typed views (`pose()` with Eidos 6×6 `covariance` → SI `std_devs`, `pose_on("port")`, `april_tags()`, `april_tags_on("port")`).
 - **On-device LED animations & queue.** Drive native Lemnos `look` patterns (`solid`, `breathe`, `chase`, `blink`), looping HSV rainbow timelines, and HeliOS named LED animation queues (`play_animation`, `release`, `animations`) directly from `LedRing`.
 - **Per-signal chainable `.refresh()` & fail-loud semantics.** Refresh any signal inline (`algaeX.refresh().asDoubleOrThrow()`), inspect `ageSeconds()` / `isFresh(maxAge)` / `hasUpdated()` / `sequence()`, and fail loudly on missing, stale, disconnected, or mismatched signals. Optional `refresh_all` is available for batched 200+ Hz loops.
 - **Managed simulated cameras (`SimCamera::launch`, `ManagedSimCamera`, `SimBundle`) & offline unit-test simulation (`use_simulated()`).** Auto-locate, Ed25519-verify, unpack, and spawn local `helios-sim` `.simbundle` instances on free localhost ports (`SimCamera::launch(...)`, cleanly stopped on `Drop`/`close()`) or connect to an already-running `helios-sim` Orion node (`"127.0.0.1:9210"`, `"sim-cam-1"`). Drive `set_robot_pose` → `sim.robot_pose`, `set_camera_pose` → `sim.camera_pose`, and `set_sensor_config` → `sim.sensor_config` from WPILib/desktop simulation while production `Raze`/`Pipeline` code connects unchanged over Orion; deterministic offline `use_simulated()` remains available for unit tests.
-- **Pure SI + FLU, zero WPILib lock-in.** Core uses meters, radians, seconds, and right-handed FLU (`+X` forward, `+Y` left, `+Z` up) with zero FRC dependencies. Optional thin geometry converters (`PDGeometry`, `pdlib::wpilib`, `pdlib_wpilib`) convert pure value types in both directions — never wrapping `SwerveDrivePoseEstimator` or WPILib subsystems.
+- **Pure SI + FLU, zero WPILib lock-in.** Core uses meters, radians, seconds, and right-handed FLU (`+X` forward, `+Y` left, `+Z` up) with zero WPILib dependencies. Optional thin geometry converters (`PDGeometry`, `pdlib::wpilib`, `pdlib_wpilib`) convert pure value types in both directions — never wrapping `SwerveDrivePoseEstimator` or WPILib subsystems.
 
 ## Quickstart
 

@@ -5,58 +5,58 @@
 
 #include <pdlib/pdlib.hpp>
 
-#include <frc/geometry/Pose2d.h>
-#include <frc/geometry/Pose3d.h>
-#include <frc/geometry/Quaternion.h>
-#include <frc/geometry/Rotation2d.h>
-#include <frc/geometry/Rotation3d.h>
-#include <frc/geometry/Transform3d.h>
-#include <frc/geometry/Translation3d.h>
-#include <units/angle.h>
-#include <units/length.h>
-#include <units/time.h>
+#include <wpi/math/geometry/Pose2d.hpp>
+#include <wpi/math/geometry/Pose3d.hpp>
+#include <wpi/math/geometry/Quaternion.hpp>
+#include <wpi/math/geometry/Rotation2d.hpp>
+#include <wpi/math/geometry/Rotation3d.hpp>
+#include <wpi/math/geometry/Transform3d.hpp>
+#include <wpi/math/geometry/Translation3d.hpp>
+#include <wpi/units/angle.hpp>
+#include <wpi/units/length.hpp>
+#include <wpi/units/time.hpp>
 
 namespace pdlib::wpilib {
 
-[[nodiscard]] inline frc::Rotation3d to_rotation3d(const Quaternion &q) noexcept {
-    return frc::Rotation3d(frc::Quaternion(q.w, q.x, q.y, q.z));
+[[nodiscard]] inline wpi::math::Rotation3d to_rotation3d(const Quaternion &q) noexcept {
+    return wpi::math::Rotation3d(wpi::math::Quaternion(q.w, q.x, q.y, q.z));
 }
 
-[[nodiscard]] inline frc::Pose3d to_pose3d(const Pose3d &p) noexcept {
-    return frc::Pose3d(
-        frc::Translation3d(
-            units::meter_t{p.translation.x},
-            units::meter_t{p.translation.y},
-            units::meter_t{p.translation.z}
+[[nodiscard]] inline wpi::math::Pose3d to_pose3d(const Pose3d &p) noexcept {
+    return wpi::math::Pose3d(
+        wpi::math::Translation3d(
+            wpi::units::meter_t{p.translation.x},
+            wpi::units::meter_t{p.translation.y},
+            wpi::units::meter_t{p.translation.z}
         ),
         to_rotation3d(p.rotation)
     );
 }
 
-[[nodiscard]] inline frc::Pose2d to_pose2d(const Pose3d &p) noexcept {
-    return frc::Pose2d(
-        units::meter_t{p.translation.x},
-        units::meter_t{p.translation.y},
-        frc::Rotation2d(units::radian_t{p.yaw_rad()})
+[[nodiscard]] inline wpi::math::Pose2d to_pose2d(const Pose3d &p) noexcept {
+    return wpi::math::Pose2d(
+        wpi::units::meter_t{p.translation.x},
+        wpi::units::meter_t{p.translation.y},
+        wpi::math::Rotation2d(wpi::units::radian_t{p.yaw_rad()})
     );
 }
 
-[[nodiscard]] inline frc::Transform3d to_transform3d(const Transform3d &t) noexcept {
-    return frc::Transform3d(
-        frc::Translation3d(
-            units::meter_t{t.translation.x},
-            units::meter_t{t.translation.y},
-            units::meter_t{t.translation.z}
+[[nodiscard]] inline wpi::math::Transform3d to_transform3d(const Transform3d &t) noexcept {
+    return wpi::math::Transform3d(
+        wpi::math::Translation3d(
+            wpi::units::meter_t{t.translation.x},
+            wpi::units::meter_t{t.translation.y},
+            wpi::units::meter_t{t.translation.z}
         ),
         to_rotation3d(t.rotation)
     );
 }
 
-[[nodiscard]] inline units::second_t to_timestamp(const PoseEstimate &est) noexcept {
-    return units::second_t{est.timestamp_s()};
+[[nodiscard]] inline wpi::units::second_t to_timestamp(const PoseEstimate &est) noexcept {
+    return wpi::units::second_t{est.timestamp_s()};
 }
 
-[[nodiscard]] inline Pose3d from_pose3d(const frc::Pose3d &p) noexcept {
+[[nodiscard]] inline Pose3d from_pose3d(const wpi::math::Pose3d &p) noexcept {
     const auto q = p.Rotation().GetQuaternion();
     return Pose3d{
         Vec3{p.X().value(), p.Y().value(), p.Z().value()},
@@ -64,11 +64,11 @@ namespace pdlib::wpilib {
     };
 }
 
-[[nodiscard]] inline Pose3d from_pose2d(const frc::Pose2d &p) noexcept {
-    return from_pose3d(frc::Pose3d(p));
+[[nodiscard]] inline Pose3d from_pose2d(const wpi::math::Pose2d &p) noexcept {
+    return from_pose3d(wpi::math::Pose3d(p));
 }
 
-[[nodiscard]] inline Transform3d from_transform3d(const frc::Transform3d &t) noexcept {
+[[nodiscard]] inline Transform3d from_transform3d(const wpi::math::Transform3d &t) noexcept {
     const auto q = t.Rotation().GetQuaternion();
     return Transform3d{
         Vec3{t.X().value(), t.Y().value(), t.Z().value()},

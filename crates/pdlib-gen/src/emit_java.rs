@@ -110,7 +110,13 @@ pub fn generate() -> Vec<GeneratedFile> {
             rel_path: "vendordeps/PDLib-2027.json".to_owned(),
             content: emit_vendordep(
                 2027,
-                &["linuxarm64", "linuxx86-64", "osxuniversal", "windowsx86-64"],
+                &[
+                    "linuxsystemcore",
+                    "linuxarm64",
+                    "linuxx86-64",
+                    "osxuniversal",
+                    "windowsx86-64",
+                ],
             ),
         },
     ]
@@ -1590,33 +1596,33 @@ import ca.pd.lib.Pose3d;
 public final class PDGeometry {{
     private PDGeometry() {{}}
 
-    public static edu.wpi.first.math.geometry.Rotation3d toRotation3d(Pose3d p) {{
-        return new edu.wpi.first.math.geometry.Rotation3d(
-            new edu.wpi.first.math.geometry.Quaternion(p.qw, p.qx, p.qy, p.qz)
+    public static org.wpilib.math.geometry.Rotation3d toRotation3d(Pose3d p) {{
+        return new org.wpilib.math.geometry.Rotation3d(
+            new org.wpilib.math.geometry.Quaternion(p.qw, p.qx, p.qy, p.qz)
         );
     }}
 
-    public static edu.wpi.first.math.geometry.Pose3d toPose3d(Pose3d p) {{
-        return new edu.wpi.first.math.geometry.Pose3d(p.x, p.y, p.z, toRotation3d(p));
+    public static org.wpilib.math.geometry.Pose3d toPose3d(Pose3d p) {{
+        return new org.wpilib.math.geometry.Pose3d(p.x, p.y, p.z, toRotation3d(p));
     }}
 
-    public static edu.wpi.first.math.geometry.Pose2d toPose2d(Pose3d p) {{
-        return new edu.wpi.first.math.geometry.Pose2d(
-            p.x, p.y, new edu.wpi.first.math.geometry.Rotation2d(p.yawRad())
+    public static org.wpilib.math.geometry.Pose2d toPose2d(Pose3d p) {{
+        return new org.wpilib.math.geometry.Pose2d(
+            p.x, p.y, new org.wpilib.math.geometry.Rotation2d(p.yawRad())
         );
     }}
 
-    public static Pose3d fromPose3d(edu.wpi.first.math.geometry.Pose3d p) {{
-        edu.wpi.first.math.geometry.Quaternion q = p.getRotation().getQuaternion();
+    public static Pose3d fromPose3d(org.wpilib.math.geometry.Pose3d p) {{
+        org.wpilib.math.geometry.Quaternion q = p.getRotation().getQuaternion();
         return new Pose3d(p.getX(), p.getY(), p.getZ(), q.getW(), q.getX(), q.getY(), q.getZ());
     }}
 
-    public static Pose3d fromPose2d(edu.wpi.first.math.geometry.Pose2d p) {{
-        return fromPose3d(new edu.wpi.first.math.geometry.Pose3d(p));
+    public static Pose3d fromPose2d(org.wpilib.math.geometry.Pose2d p) {{
+        return fromPose3d(new org.wpilib.math.geometry.Pose3d(p));
     }}
 
-    public static Pose3d fromTransform3d(edu.wpi.first.math.geometry.Transform3d t) {{
-        edu.wpi.first.math.geometry.Quaternion q = t.getRotation().getQuaternion();
+    public static Pose3d fromTransform3d(org.wpilib.math.geometry.Transform3d t) {{
+        org.wpilib.math.geometry.Quaternion q = t.getRotation().getQuaternion();
         return new Pose3d(t.getX(), t.getY(), t.getZ(), q.getW(), q.getX(), q.getY(), q.getZ());
     }}
 }}
@@ -1647,18 +1653,9 @@ allprojects {{
             name = 'WPILib'
             url = uri('https://frcmaven.wpi.edu/artifactory/release/')
         }}
-    }}
-}}
-
-subprojects {{
-    plugins.withId('java') {{
-        java {{
-            sourceCompatibility = JavaVersion.VERSION_17
-            targetCompatibility = JavaVersion.VERSION_17
-        }}
-        tasks.withType(JavaCompile).configureEach {{
-            options.encoding = 'UTF-8'
-            options.release = 17
+        maven {{
+            name = 'WPILibDev'
+            url = uri('https://frcmaven.wpi.edu/artifactory/development/')
         }}
     }}
 }}
@@ -1673,6 +1670,16 @@ fn emit_core_build_gradle() -> String {
 // Bundles native libraries placed under src/main/resources/native/<platform>/libpdlib.so.
 plugins {{
     id 'java-library'
+}}
+
+java {{
+    sourceCompatibility = JavaVersion.VERSION_17
+    targetCompatibility = JavaVersion.VERSION_17
+}}
+
+tasks.withType(JavaCompile).configureEach {{
+    options.encoding = 'UTF-8'
+    options.release = 17
 }}
 
 base {{
@@ -1695,13 +1702,23 @@ jar {{
 fn emit_wpilib_build_gradle() -> String {
     format!(
         r#"// {GENERATED_BANNER}
-// Thin optional WPILib geometry conversions ONLY (PDGeometry.java).
+// Thin optional WPILib 2027 geometry conversions ONLY (PDGeometry.java).
 // Zero WPILib proxy or subsystem wrappers.
 plugins {{
     id 'java-library'
 }}
 
-def wpilibVersion = findProperty('wpilibVersion') ?: '2026.2.2'
+def wpilibVersion = findProperty('wpilibVersion') ?: '2027.0.0-alpha-8'
+
+java {{
+    sourceCompatibility = JavaVersion.VERSION_25
+    targetCompatibility = JavaVersion.VERSION_25
+}}
+
+tasks.withType(JavaCompile).configureEach {{
+    options.encoding = 'UTF-8'
+    options.release = 25
+}}
 
 base {{
     archivesName = 'pdlib-wpilib'
@@ -1709,10 +1726,9 @@ base {{
 
 dependencies {{
     api project(':pdlib-core')
-    compileOnly "edu.wpi.first.wpimath:wpimath-java:${{wpilibVersion}}"
-    compileOnly "edu.wpi.first.wpiunits:wpiunits-java:${{wpilibVersion}}"
-    compileOnly "edu.wpi.first.wpiutil:wpiutil-java:${{wpilibVersion}}"
-    compileOnly "com.fasterxml.jackson.core:jackson-annotations:2.23"
+    compileOnly "org.wpilib.wpimath:wpimath-java:${{wpilibVersion}}"
+    compileOnly "org.wpilib.wpiunits:wpiunits-java:${{wpilibVersion}}"
+    compileOnly "org.wpilib.wpiutil:wpiutil-java:${{wpilibVersion}}"
 }}
 
 jar {{
@@ -1740,9 +1756,10 @@ fn emit_vendordep(year: u32, platforms: &[&str]) -> String {
         "name": "PDLib",
         "version": pkg_ver.clone(),
         "frcYear": year.to_string(),
+        "wpilibYear": "2027_alpha7",
         "uuid": format!("8b7e4c10-2d4f-4a8e-9b1c-70d11b00{year}"),
         "mavenUrls": [
-            "https://maven.prometheusdynamics.ca/releases"
+            "https://maven.prometheus-dynamics.ca/Prometheus-Dynamics/PDLib"
         ],
         "jsonUrl": format!(
             "https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/main/vendordeps/PDLib-{year}.json"

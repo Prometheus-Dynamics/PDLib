@@ -9,33 +9,33 @@ import ca.pd.lib.Pose3d;
 public final class PDGeometry {
     private PDGeometry() {}
 
-    public static edu.wpi.first.math.geometry.Rotation3d toRotation3d(Pose3d p) {
-        return new edu.wpi.first.math.geometry.Rotation3d(
-            new edu.wpi.first.math.geometry.Quaternion(p.qw, p.qx, p.qy, p.qz)
+    public static org.wpilib.math.geometry.Rotation3d toRotation3d(Pose3d p) {
+        return new org.wpilib.math.geometry.Rotation3d(
+            new org.wpilib.math.geometry.Quaternion(p.qw, p.qx, p.qy, p.qz)
         );
     }
 
-    public static edu.wpi.first.math.geometry.Pose3d toPose3d(Pose3d p) {
-        return new edu.wpi.first.math.geometry.Pose3d(p.x, p.y, p.z, toRotation3d(p));
+    public static org.wpilib.math.geometry.Pose3d toPose3d(Pose3d p) {
+        return new org.wpilib.math.geometry.Pose3d(p.x, p.y, p.z, toRotation3d(p));
     }
 
-    public static edu.wpi.first.math.geometry.Pose2d toPose2d(Pose3d p) {
-        return new edu.wpi.first.math.geometry.Pose2d(
-            p.x, p.y, new edu.wpi.first.math.geometry.Rotation2d(p.yawRad())
+    public static org.wpilib.math.geometry.Pose2d toPose2d(Pose3d p) {
+        return new org.wpilib.math.geometry.Pose2d(
+            p.x, p.y, new org.wpilib.math.geometry.Rotation2d(p.yawRad())
         );
     }
 
-    public static Pose3d fromPose3d(edu.wpi.first.math.geometry.Pose3d p) {
-        edu.wpi.first.math.geometry.Quaternion q = p.getRotation().getQuaternion();
+    public static Pose3d fromPose3d(org.wpilib.math.geometry.Pose3d p) {
+        org.wpilib.math.geometry.Quaternion q = p.getRotation().getQuaternion();
         return new Pose3d(p.getX(), p.getY(), p.getZ(), q.getW(), q.getX(), q.getY(), q.getZ());
     }
 
-    public static Pose3d fromPose2d(edu.wpi.first.math.geometry.Pose2d p) {
-        return fromPose3d(new edu.wpi.first.math.geometry.Pose3d(p));
+    public static Pose3d fromPose2d(org.wpilib.math.geometry.Pose2d p) {
+        return fromPose3d(new org.wpilib.math.geometry.Pose3d(p));
     }
 
-    public static Pose3d fromTransform3d(edu.wpi.first.math.geometry.Transform3d t) {
-        edu.wpi.first.math.geometry.Quaternion q = t.getRotation().getQuaternion();
+    public static Pose3d fromTransform3d(org.wpilib.math.geometry.Transform3d t) {
+        org.wpilib.math.geometry.Quaternion q = t.getRotation().getQuaternion();
         return new Pose3d(t.getX(), t.getY(), t.getZ(), q.getW(), q.getX(), q.getY(), q.getZ());
     }
 }

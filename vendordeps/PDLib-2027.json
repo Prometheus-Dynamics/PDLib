@@ -3,6 +3,7 @@
     {
       "artifactId": "pdlib-cpp",
       "binaryPlatforms": [
+        "linuxsystemcore",
         "linuxarm64",
         "linuxx86-64",
         "osxuniversal",
@@ -37,6 +38,7 @@
       "isJar": false,
       "skipInvalidPlatforms": true,
       "validPlatforms": [
+        "linuxsystemcore",
         "linuxarm64",
         "linuxx86-64",
         "osxuniversal",
@@ -47,9 +49,10 @@
   ],
   "jsonUrl": "https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/main/vendordeps/PDLib-2027.json",
   "mavenUrls": [
-    "https://maven.prometheusdynamics.ca/releases"
+    "https://maven.prometheus-dynamics.ca/Prometheus-Dynamics/PDLib"
   ],
   "name": "PDLib",
   "uuid": "8b7e4c10-2d4f-4a8e-9b1c-70d11b002027",
-  "version": "2027.0.0"
+  "version": "2027.0.0",
+  "wpilibYear": "2027_alpha7"
 }

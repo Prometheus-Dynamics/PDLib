@@ -26,6 +26,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -376,11 +377,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Set up JDK 21
+      - name: Set up JDK 25
         uses: actions/setup-java@v6
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: "25"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -471,7 +472,10 @@ jobs:
             (cd "$stage" && zip -r -9 "$out_zip" .)
           }
 
-          # Maven JNI native zips (pdlib-native) + C++ binary zips (pdlib-cpp)
+          # Maven JNI native zips (pdlib-native) + C++ binary zips (pdlib-cpp), release + debug classifiers
+          make_platform_zip linuxsystemcore "linux/systemcore/shared" \
+            "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxsystemcore.zip" \
+            staged-natives/native-linux/linuxarm64/libpdlib.so
           make_platform_zip linuxarm64 "linux/arm64/shared" \
             "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxarm64.zip" \
             staged-natives/native-linux/linuxarm64/libpdlib.so
@@ -487,6 +491,8 @@ jobs:
 
           cp "staged-natives/native-linux/packages/pdlib-cpp-${MAVEN_VER}-headers.zip" \
             "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-headers.zip"
+          cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxsystemcore.zip" \
+            "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-linuxsystemcore.zip"
           cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxarm64.zip" \
             "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-linuxarm64.zip"
           cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-linuxx86-64.zip" \
@@ -498,6 +504,19 @@ jobs:
             staged-natives/native-windows/windowsx86-64/pdlib.dll \
             staged-natives/native-windows/windowsx86-64/pdlib.lib \
             staged-natives/native-windows/windowsx86-64/pdlib.dll.lib
+
+          # WPILib GradleRIO projects resolve <platform>debug in debug/sim configs
+          for plat in linuxsystemcore linuxarm64 linuxx86-64 osxuniversal windowsx86-64; do
+            cp "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-${plat}.zip" \
+               "$BASE/pdlib-native/${MAVEN_VER}/pdlib-native-${MAVEN_VER}-${plat}debug.zip"
+            cp "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-${plat}.zip" \
+               "$BASE/pdlib-cpp/${MAVEN_VER}/pdlib-cpp-${MAVEN_VER}-${plat}debug.zip"
+          done
+
+          # Also expose raw zips cleanly for Gradle maven-publish in publish job
+          mkdir -p "$DIST/maven-zips"
+          cp "$BASE/pdlib-native/${MAVEN_VER}/"*.zip "$DIST/maven-zips/"
+          cp "$BASE/pdlib-cpp/${MAVEN_VER}/"*.zip "$DIST/maven-zips/"
 
           # POMs + maven-metadata.xml + checksums (.md5, .sha1, .sha256)
           python3 - "$BASE" "$MAVEN_VER" <<'PY'
@@ -669,31 +688,130 @@ jobs:
           retention-days: 30
           if-no-files-found: error
 
-      - name: Optional Maven repository publish (when publishing and secrets are configured)
+      - name: Set up JDK 25 for Maven publish
+        if: needs.resolve-meta.outputs.should_publish == 'true'
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Gradle for Maven publish
+        if: needs.resolve-meta.outputs.should_publish == 'true'
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: 9.9.3
+
+      - name: Publish Maven packages to GitHub Packages (and optional custom Maven)
         if: needs.resolve-meta.outputs.should_publish == 'true'
         shell: bash
         env:
           SAFE_VERSION: ${{ needs.resolve-meta.outputs.safe_version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_ACTOR: ${{ github.actor }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
           MAVEN_USERNAME: ${{ secrets.MAVEN_USERNAME }}
           MAVEN_PASSWORD: ${{ secrets.MAVEN_PASSWORD }}
-          MAVEN_URL: ${{ vars.MAVEN_URL || 'https://maven.prometheusdynamics.ca/releases' }}
+          MAVEN_URL: ${{ vars.MAVEN_URL || '' }}
         run: |
           set -euo pipefail
-          if [[ -z "${MAVEN_USERNAME:-}" || -z "${MAVEN_PASSWORD:-}" ]]; then
-            echo "Skipping Maven publish: MAVEN_USERNAME / MAVEN_PASSWORD secrets not configured."
-            exit 0
-          fi
-          STAGE="$PWD/maven-upload"
-          rm -rf "$STAGE" && mkdir -p "$STAGE"
-          python3 -m zipfile -e "pdlib-release-bundle/pdlib-maven-${SAFE_VERSION}.zip" "$STAGE"
-          base_url="${MAVEN_URL%/}"
-          while IFS= read -r -d '' file; do
-            rel="${file#${STAGE}/}"
-            echo "Uploading ${rel} -> ${base_url}/${rel}"
-            curl --fail --silent --show-error \
-              -u "${MAVEN_USERNAME}:${MAVEN_PASSWORD}" \
-              -T "$file" "${base_url}/${rel}"
-          done < <(find "$STAGE" -type f -print0 | sort -z)
+          PUB="$PWD/maven-publish-proj"
+          rm -rf "$PUB" && mkdir -p "$PUB"
+          cat > "$PUB/settings.gradle" <<'EOF'
+          rootProject.name = 'pdlib-publish'
+          EOF
+          cat > "$PUB/build.gradle" <<'EOF'
+          plugins {
+              id 'maven-publish'
+          }
+          def ver = System.getenv('SAFE_VERSION')
+          def bundleDir = file(System.getenv('BUNDLE_DIR'))
+          def zipsDir = file(System.getenv('ZIPS_DIR'))
+          def platforms = ['linuxsystemcore', 'linuxarm64', 'linuxx86-64', 'osxuniversal', 'windowsx86-64']
+
+          publishing {
+              publications {
+                  coreJava(MavenPublication) {
+                      groupId = 'ca.pd.lib'
+                      artifactId = 'pdlib-core-java'
+                      version = ver
+                      artifact(new File(bundleDir, "pdlib-core-${ver}.jar"))
+                  }
+                  wpilibJava(MavenPublication) {
+                      groupId = 'ca.pd.lib'
+                      artifactId = 'pdlib-wpilib-java'
+                      version = ver
+                      artifact(new File(bundleDir, "pdlib-wpilib-${ver}.jar"))
+                      pom.withXml {
+                          def deps = asNode().appendNode('dependencies')
+                          def d = deps.appendNode('dependency')
+                          d.appendNode('groupId', 'ca.pd.lib')
+                          d.appendNode('artifactId', 'pdlib-core-java')
+                          d.appendNode('version', ver)
+                          d.appendNode('scope', 'compile')
+                      }
+                  }
+                  nativeJni(MavenPublication) {
+                      groupId = 'ca.pd.lib'
+                      artifactId = 'pdlib-native'
+                      version = ver
+                      pom { packaging = 'pom' }
+                      platforms.each { p ->
+                          artifact(new File(zipsDir, "pdlib-native-${ver}-${p}.zip")) {
+                              classifier = p
+                              extension = 'zip'
+                          }
+                          artifact(new File(zipsDir, "pdlib-native-${ver}-${p}debug.zip")) {
+                              classifier = "${p}debug"
+                              extension = 'zip'
+                          }
+                      }
+                  }
+                  cpp(MavenPublication) {
+                      groupId = 'ca.pd.lib'
+                      artifactId = 'pdlib-cpp'
+                      version = ver
+                      pom { packaging = 'pom' }
+                      artifact(new File(zipsDir, "pdlib-cpp-${ver}-headers.zip")) {
+                          classifier = 'headers'
+                          extension = 'zip'
+                      }
+                      platforms.each { p ->
+                          artifact(new File(zipsDir, "pdlib-cpp-${ver}-${p}.zip")) {
+                              classifier = p
+                              extension = 'zip'
+                          }
+                          artifact(new File(zipsDir, "pdlib-cpp-${ver}-${p}debug.zip")) {
+                              classifier = "${p}debug"
+                              extension = 'zip'
+                          }
+                      }
+                  }
+              }
+              repositories {
+                  maven {
+                      name = 'GitHubPackages'
+                      url = uri("https://maven.pkg.github.com/${System.getenv('GITHUB_REPOSITORY')}")
+                      credentials {
+                          username = System.getenv('GITHUB_ACTOR')
+                          password = System.getenv('GH_TOKEN')
+                      }
+                  }
+                  if (System.getenv('MAVEN_URL') && System.getenv('MAVEN_USERNAME') && System.getenv('MAVEN_PASSWORD')) {
+                      maven {
+                          name = 'CustomMaven'
+                          url = uri(System.getenv('MAVEN_URL'))
+                          credentials {
+                              username = System.getenv('MAVEN_USERNAME')
+                              password = System.getenv('MAVEN_PASSWORD')
+                          }
+                      }
+                  }
+              }
+          }
+          EOF
+          BUNDLE_DIR="$PWD/pdlib-release-bundle" \
+          ZIPS_DIR="$PWD/artifacts/java-maven/maven-zips" \
+            gradle --no-daemon -p "$PUB" publish
 
       - name: Publish GitHub Release
         if: needs.resolve-meta.outputs.should_publish == 'true'
@@ -705,24 +823,46 @@ jobs:
           IS_PRERELEASE: ${{ needs.resolve-meta.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-          args=(
-            "$TAG_NAME"
-            pdlib-release-bundle/*
-            --title "PDLib ${VERSION}"
-            --generate-notes
-            --verify-tag
-          )
-          if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
-            # On workflow_dispatch publish, allow creating the tag at the current commit
+          cat > release-notes.md <<EOF
+          # PDLib ${VERSION}
+
+          Client library for **HeliOS Raze**, **2027 WPILib SystemCore**, and **Orion** hardware.
+
+          - **Documentation:** https://docs.prometheus-dynamics.ca/
+
+          ## Quick Install (WPILib 2027 VS Code)
+
+          Open Command Palette (\`Ctrl+Shift+P\` / \`Cmd+Shift+P\`) → **WPILib: Manage Vendor Libraries** → **Install new libraries (online)** and paste:
+
+          \`\`\`text
+          https://raw.githubusercontent.com/Prometheus-Dynamics/PDLib/refs/heads/main/vendordeps/PDLib-2027.json
+          \`\`\`
+
+          - **Maven URL:** \`https://maven.prometheus-dynamics.ca/Prometheus-Dynamics/PDLib\`
+          - **Supported platforms:** \`linuxsystemcore\`, \`linuxarm64\`, \`linuxx86-64\`, \`osxuniversal\`, \`windowsx86-64\` (release + debug classifiers)
+          EOF
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" pdlib-release-bundle/* --clobber
+            gh release edit "$TAG_NAME" --title "PDLib ${VERSION}" --notes-file release-notes.md
+          else
             args=(
               "$TAG_NAME"
               pdlib-release-bundle/*
               --title "PDLib ${VERSION}"
-              --generate-notes
-              --target "${GITHUB_SHA}"
+              --notes-file release-notes.md
+              --verify-tag
             )
+            if [[ "${GITHUB_REF}" != refs/tags/v* ]]; then
+              args=(
+                "$TAG_NAME"
+                pdlib-release-bundle/*
+                --title "PDLib ${VERSION}"
+                --notes-file release-notes.md
+                --target "${GITHUB_SHA}"
+              )
+            fi
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "${args[@]}"
           fi
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            args+=(--prerelease)
-          fi
-          gh release create "${args[@]}"

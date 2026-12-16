@@ -14,8 +14,8 @@ import ca.pd.lib.PoseSignal;
 import ca.pd.lib.Raze;
 import ca.pd.lib.SignalException;
 import ca.pd.lib.wpilib.PDGeometry;
-import edu.wpi.first.math.VecBuilder;
-import edu.wpi.first.math.estimator.SwerveDrivePoseEstimator;
+import org.wpilib.math.VecBuilder;
+import org.wpilib.math.estimator.SwerveDrivePoseEstimator;
 
 public final class RobotVisionExample implements AutoCloseable {
     // Construct devices directly by friendly name, board ID, hostname, or IP:
